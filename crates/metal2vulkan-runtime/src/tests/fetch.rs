@@ -718,4 +718,120 @@ mod on_device {
             }
         });
     }
+
+    /// A render target over a Shared buffer, in place (the buffer's linear image, which takes no
+    /// feedback usage), is fetched through its shadow on every device that reads attachments and
+    /// makes the shadow, the feedback loop or not: `exf_fetch_count` over N draws, exact, N - 1
+    /// copies of the target more than a pass of one, none through the loop. x86Sim: RADV holds
+    /// Core Animation's targets over a dma-buf's import in place, and every draw of a blend mode
+    /// that reads its own target was refused there (`Gap::Draw { AttachmentRead }`). A device
+    /// that keeps no such texture in place, or without the attachment reads, is printed.
+    #[test]
+    fn every_device_fetches_a_target_over_a_buffer_in_place_through_its_shadow() {
+        let Some(d) = fetching(
+            "exf_fetch_count",
+            "exf_fetch_count",
+            PixelFormat::RGBA32Uint,
+        ) else {
+            return;
+        };
+        each_device("fetch_over", |name, _, device| {
+            (device.grant_indices(IndexClass::Texture, 4096, DRAWS.len() as u32))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let reads = device.core().attachment_reads;
+            let state = state(name, &device, &d);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let clear = ClearColor {
+                red: 0.0,
+                green: 0.0,
+                blue: 0.0,
+                alpha: 1.0,
+            };
+            let mut t =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA32Uint, SIDE, SIDE);
+            t.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+            t.storage_mode = crate::StorageMode::Shared;
+            let align = (device.minimum_linear_texture_alignment(PixelFormat::RGBA32Uint))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let Some(memory) = device.linear_memory_alignment(&t) else {
+                println!("fetch-over: {name}: no linear image of the format");
+                return;
+            };
+            let pitch = (u64::from(SIDE) * 16).next_multiple_of(align);
+            let at = align.next_multiple_of(memory);
+            let len = at + pitch * u64::from(SIDE);
+            let mut counts = Vec::new();
+            for (&draws, index) in DRAWS.iter().zip(4096..) {
+                let block = (device.take_block(MemoryClass::Shared, len))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                let buffer = (device.new_buffer(block.id, 0, len, Some(0)))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                let color = (buffer.new_texture(&t, Some(index), at, pitch))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                if color.copied_over().is_some() {
+                    println!("fetch-over: {name}: the target is copied, not in place");
+                    return;
+                }
+                let readable = reads && color.attachment_reads();
+                assert!(
+                    !color.looped(),
+                    "{name}: an image in place takes no feedback usage"
+                );
+                assert_eq!(
+                    readable, reads,
+                    "{name}: a target in place reads through its shadow"
+                );
+                // Its first read makes the shadow, whose move home the next submission's upload
+                // records with barriers of its own: one uncounted pass first.
+                if readable {
+                    let (drew, _) = pass_of((name, &device, &queue), &state, &color, clear, 1);
+                    drew.unwrap_or_else(|error| panic!("{name}: the first pass: {error}"));
+                }
+                let (drew, counted) =
+                    pass_of((name, &device, &queue), &state, &color, clear, draws);
+                if !readable {
+                    assert!(
+                        matches!(
+                            drew,
+                            Err(Error::Unsupported(Gap::Draw {
+                                kind: DrawKind::FetchedAttachment
+                            }))
+                        ),
+                        "{name}: a device without the attachment reads: {drew:?}"
+                    );
+                    println!("fetch-over: {name}: no attachment reads; the fetching draw refused");
+                    return;
+                }
+                drew.unwrap_or_else(|error| panic!("{name}: {draws} draws: {error}"));
+                let three = 3u32.pow(draws);
+                let want: Vec<u8> = (0..SIDE * SIDE)
+                    .flat_map(|_| {
+                        [0u32, 0, 0, 1]
+                            .into_iter()
+                            .enumerate()
+                            .map(move |(k, c)| c * three + (k as u32 + 1) * (three - 1) / 2)
+                    })
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+                assert_eq!(read(&color, 16), want, "{name}: {draws} draws, every texel");
+                counts.push(counted);
+            }
+            let draws = DRAWS[1];
+            let (want, loop_reads) = more(false, draws, 16);
+            assert_eq!(
+                less(counts[1], counts[0]),
+                want,
+                "{name}: {draws} draws against 1"
+            );
+            assert_eq!(
+                counts[1].loop_reads, loop_reads,
+                "{name}: none through the loop"
+            );
+            println!(
+                "fetch-over: {name}: in place at pitch {pitch}, {draws} fetching draws exact \
+                 through copies into the shadow: {:?} against one draw's {:?}",
+                counts[1], counts[0],
+            );
+        });
+    }
 }

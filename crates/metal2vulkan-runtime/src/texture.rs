@@ -1762,9 +1762,15 @@ impl Device {
                 let layout = unsafe { core.device.get_image_subresource_layout(image, color) };
                 in_reach(layout.size, Some(reach))
             });
-        let attachment_reads = plan.attachment_reads && !laid_over;
-        // On a device without the feedback loop, a draw reads such an image through its shadow.
-        let shadowing = (attachment_reads && !core.feedback_loop).then(|| {
+        // On a device without the feedback loop, a draw reads such an image through its shadow;
+        // so it does an image in place over a buffer on any device, which takes no feedback usage
+        // (`Plan::linear_usage`), where the device makes its shadow, as a surface plane in place
+        // without the usage does (`crate::surface`). x86Sim: on RADV a target over a buffer of a
+        // dma-buf import is in place, and Core Animation's blend-mode draws, which read their own
+        // target, were refused (SwiftUI's `difference` and `multiply` drew nothing).
+        let attachment_reads = plan.attachment_reads
+            && (!laid_over || (plan.reads_attachments(core) && plan.shadow_offered(core, &shape)));
+        let shadowing = (attachment_reads && (laid_over || !core.feedback_loop)).then(|| {
             Box::new(Shadowing {
                 made: (d, shape, plan.shadow()),
                 shadow: Mutex::new(None),
