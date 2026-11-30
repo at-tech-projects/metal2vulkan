@@ -4825,7 +4825,9 @@ cache is answered compile-required on both.
   a parallelogram that width wide, and Vulkan's wider lines are a device feature (`wideLines`)
   the floor does not require; a
   viewport Vulkan's is not (a
-  negative width, a depth range past `[0, 1]`, bounds past the device's viewport limits), a
+  negative width, bounds past the device's viewport limits, or a depth range past `[0, 1]` at a
+  draw whose pass has a depth attachment or whose fragment function reads `[[position]]`'s z or
+  w; a draw where nothing reads the depth takes the range clamped to `[0, 1]`), a
   pipeline state whose formats are not the pass's attachments' (but for colours past the pass's
   last colour attachment, above), a draw that binds a texture
   whose image the pass renders, where neither the feedback loop nor a copy reads it: on a device

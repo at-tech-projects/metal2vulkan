@@ -3414,6 +3414,132 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
         });
     }
 
+    /// A viewport depth range past `[0, 1]`, OpenGL's `[-1, 1]` (NanoTimeKit's Metal watch faces
+    /// set it), is set on every device, and a draw through it whose pass has no depth attachment
+    /// and whose fragment function reads no `[[position]]` z draws as Metal draws it: the depth
+    /// shows nowhere. A draw into a depth attachment, `UNORM` or float, and one whose fragment
+    /// function reads `[[position]].z` (`depth_fragment`), which Metal answers with
+    /// `znear + z * (zfar - znear)` unclamped (an Apple M1), are refused; so they are under a
+    /// range set again past it, and drawn again once the range is back in `[0, 1]`.
+    #[test]
+    fn every_device_draws_through_a_depth_range_past_zero_to_one_where_nothing_reads_the_depth() {
+        let (Some(library), Some(linked)) = (
+            examples(),
+            library(&fixtures_dir().join("examples/icb_linked_arguments.ll")),
+        ) else {
+            return;
+        };
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let mut unorm = plain.clone();
+        unorm.depth_format = Some(PixelFormat::Depth16Unorm);
+        let mut float = plain.clone();
+        float.depth_format = Some(PixelFormat::Depth32Float);
+        let function = |name| {
+            StageSource::Function(FunctionDescriptor::new(
+                linked.function(name).expect("the function"),
+            ))
+        };
+        let mut position = RenderPipelineDescriptor::new(function("plain_vertex"));
+        position.fragment = Some(function("depth_fragment"));
+        position.color_attachments[0] =
+            Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
+        each_device("draw_depth_range", |name, _, device| {
+            device
+                .grant_indices(IndexClass::Texture, 4096, 4)
+                .expect("a grant");
+            let plain = state(name, &device, &plain);
+            let position = state(name, &device, &position);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let color = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let range = |znear: f64, zfar: f64| Viewport {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width: f64::from(SIDE),
+                height: f64::from(SIDE),
+                znear,
+                zfar,
+            };
+            let queue = device.new_command_queue(4).expect("a queue");
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let refused = |got: Result<(), Error>, case: &str| {
+                let want = Err::<(), _>(Error::Unsupported(Gap::Draw {
+                    kind: DrawKind::Viewport,
+                }));
+                assert_eq!(format!("{got:?}"), format!("{want:?}"), "{name}: {case}");
+            };
+
+            // No depth attachment, a fragment function that reads no depth: drawn.
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            draw(encoder.set_render_pipeline_state(&plain));
+            draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+            draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+            for (znear, zfar) in [(-1.0, 1.0), (1.0, -1.0), (0.5, 2.0)] {
+                draw(encoder.set_viewport(range(znear, zfar)));
+                draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
+            }
+            // A fragment function that reads `[[position]].z`: refused, then drawn in [0, 1].
+            draw(encoder.set_render_pipeline_state(&position));
+            draw(encoder.set_viewport(range(-1.0, 1.0)));
+            refused(
+                encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0),
+                "a fragment function that reads [[position]].z",
+            );
+            draw(encoder.set_viewport(range(0.0, 1.0)));
+            draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            // The last draw through the colored state again, past [0, 1].
+            draw(encoder.set_render_pipeline_state(&plain));
+            draw(encoder.set_viewport(range(-1.0, 1.0)));
+            draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let white = [1.0; 4];
+            assert_eq!(
+                read(&color, 4),
+                texels(|_, _| white),
+                "{name}: no depth attachment"
+            );
+
+            // A depth attachment, UNORM or float: refused.
+            for (format, d, index) in [
+                (PixelFormat::Depth16Unorm, &unorm, 4096),
+                (PixelFormat::Depth32Float, &float, 4097),
+            ] {
+                let with_depth = state(name, &device, d);
+                let mut zd = TextureDescriptor::new(TextureType::Type2D, format, SIDE, SIDE);
+                zd.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+                zd.storage_mode = StorageMode::Shared;
+                let depth = (device.new_texture(&zd, Some(index)))
+                    .unwrap_or_else(|error| panic!("{name}: {format:?}: {error}"));
+                let mut p = pass(&color, None);
+                p.depth_attachment.texture = Some(depth.clone());
+                p.depth_attachment.load_action = crate::LoadAction::Clear;
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = (command_buffer.render_command_encoder(&p))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                draw(encoder.set_render_pipeline_state(&with_depth));
+                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                draw(encoder.set_viewport(range(-1.0, 1.0)));
+                refused(
+                    encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0),
+                    &format!("a {format:?} attachment"),
+                );
+                draw(encoder.set_viewport(range(0.0, 1.0)));
+                draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
+                encoder.end_encoding();
+                run(name, &command_buffer);
+            }
+            println!("{name}: a depth range past [0, 1] drawn where nothing reads the depth");
+        });
+    }
+
     /// A pass with a visibility result buffer draws, keeps the buffer until its command buffer
     /// retires, and leaves its bytes as they were, as Metal's pass does where its encoder enables
     /// no mode: `Disabled` at any offset records nothing, and the pass takes the submission,

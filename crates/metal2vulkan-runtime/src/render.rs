@@ -257,6 +257,10 @@ pub(crate) struct RenderCompiled {
     /// Metal rasterizes no point of such a function and runs its vertex function all the same
     /// (`metal2vulkan::pipeline::GraphicsState::writes_point_size`).
     rasterizes_points: bool,
+    /// Whether the fragment function may read `[[position]]`'s z or w
+    /// (`CompiledFunction::reads_position_depth`), where the viewport's depth range shows; `false`
+    /// without a fragment function.
+    pub(crate) reads_position_depth: bool,
     /// The translator's notes of where the pipeline's answers may differ from Metal's, and its
     /// functions' constexpr samplers' (`constexpr_notes`).
     notes: Vec<PrecisionNote>,
@@ -1297,6 +1301,11 @@ impl RenderCompiled {
             later: Mutex::new(Vec::new()),
             rasterizes_points: pipeline.graphics.writes_point_size
                 || lowered.input_primitive_topology == PrimitiveTopologyClass::Point,
+            reads_position_depth: match &lowered.fragment {
+                None => false,
+                Some(StageSource::Compiled(function)) => function.reads_position_depth(),
+                Some(_) => true,
+            },
             notes,
             digest: pipeline.content_digest(),
             draws,
