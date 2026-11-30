@@ -61,8 +61,12 @@ pub const TIME_DOMAINS: [vk::TimeDomainKHR; 2] =
 /// report is read once, at its first loss ([`DeviceLoss::fault`](crate::DeviceLoss::fault)),
 /// `VK_EXT_pipeline_robustness`, with its `pipelineRobustness` feature where the device reports it,
 /// through which a kernel's pipeline contains its buffer arguments' storage buffers by robust
-/// buffer access 2, and `VK_KHR_maintenance8` ([`MAINTENANCE8`]), for the
-/// optional feature of its own.
+/// buffer access 2, `VK_KHR_maintenance8` ([`MAINTENANCE8`]), for the
+/// optional feature of its own, and `VK_EXT_extended_dynamic_state`, with its
+/// `extendedDynamicState` feature where the device reports it, for no state of its own: every
+/// render pipeline's dynamic state is Vulkan 1.3's, and RADV of Mesa 26.3.1 makes the cache of
+/// the fragment epilogs such state needs only on a device that enables this feature or a few
+/// others ([`DYNAMIC_STATE_EPILOGS`]).
 pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
     ash::khr::shader_maximal_reconvergence::NAME,
     ash::khr::shader_subgroup_uniform_control_flow::NAME,
@@ -82,6 +86,7 @@ pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
     ash::ext::device_fault::NAME,
     ash::ext::pipeline_robustness::NAME,
     MAINTENANCE8,
+    ash::ext::extended_dynamic_state::NAME,
 ];
 
 /// `VK_KHR_maintenance8`, which ash 0.38 does not bind: one of [`OPTIONAL_EXTENSIONS`], for its
@@ -232,6 +237,8 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
         Some(VkExtension::ExtExternalMemoryHost)
     } else if name == ash::ext::pipeline_robustness::NAME {
         Some(VkExtension::ExtPipelineRobustness)
+    } else if name == ash::ext::extended_dynamic_state::NAME {
+        Some(VkExtension::ExtExtendedDynamicState)
     } else {
         None
     }
@@ -429,6 +436,9 @@ pub struct Features {
     /// `VkPhysicalDevicePipelineRobustnessFeaturesEXT`, of `VK_EXT_pipeline_robustness`: read and
     /// enabled only where the device lists it ([`OPTIONAL_EXTENSIONS`]).
     pub pipeline_robustness: vk::PhysicalDevicePipelineRobustnessFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceExtendedDynamicStateFeaturesEXT`, of `VK_EXT_extended_dynamic_state`:
+    /// read and enabled only where the device lists it ([`DYNAMIC_STATE_EPILOGS`]).
+    pub extended_dynamic_state: vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'static>,
 }
 
 /// One feature: the Vulkan structure that reports it, its member as ash spells it, the member, and
@@ -503,6 +513,9 @@ macro_rules! feature {
     };
     (@structure pipeline_robustness) => {
         "VkPhysicalDevicePipelineRobustnessFeaturesEXT"
+    };
+    (@structure extended_dynamic_state) => {
+        "VkPhysicalDeviceExtendedDynamicStateFeaturesEXT"
     };
     (@translator) => {
         None
@@ -812,6 +825,19 @@ pub(crate) const FAULT_REPORTS: &[Feature] = &[feature!(fault.device_fault)];
 pub(crate) const PIPELINE_ROBUSTNESS: &[Feature] =
     &[feature!(pipeline_robustness.pipeline_robustness => PipelineRobustness)];
 
+/// The feature of `VK_EXT_extended_dynamic_state` (one of [`OPTIONAL_EXTENSIONS`]): enabled where
+/// the device lists the extension and reports it. It adds no form and no state: the dynamic state
+/// every render pipeline takes is Vulkan 1.3's own, which needs no feature. RADV (Mesa 26.3.1;
+/// Mesa's main makes the cache on every device since its commit 108edde0, 2026-11-24) draws a fragment function's
+/// depth or stencil output under a dynamic depth or stencil test enable through a fragment
+/// epilog, and makes the device's cache of epilogs only where a device enables one of a few
+/// features, this among them: a device that enables none of them dereferences the cache's null
+/// operations at such a draw, in `vkCmdDraw*`, and takes the process down. The translator's
+/// description states it and the extension, which it already counts on every Vulkan 1.3 device:
+/// no answer changes.
+pub(crate) const DYNAMIC_STATE_EPILOGS: &[Feature] =
+    &[feature!(extended_dynamic_state.extended_dynamic_state => ExtendedDynamicState)];
+
 /// The features of [`INDIRECT_COMMANDS`]: enabled together where the device offers indirect
 /// command buffers ([`IndirectCommandLimits`]), and neither otherwise. The translator is told of
 /// neither `maintenance5` nor `VK_KHR_maintenance5`: told, it would hold `A8Unorm` in `A8_UNORM`
@@ -842,6 +868,7 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
     LINEAR_ATTACHMENTS,
     FAULT_REPORTS,
     PIPELINE_ROBUSTNESS,
+    DYNAMIC_STATE_EPILOGS,
     INDIRECT_COMMAND_FEATURES,
 ];
 
@@ -1240,6 +1267,7 @@ unsafe fn query(
         let maintenance5_listed = listed(ash::khr::maintenance5::NAME);
         let maintenance8_listed = listed(MAINTENANCE8);
         let pipeline_robustness_listed = listed(ash::ext::pipeline_robustness::NAME);
+        let extended_dynamic_state_listed = listed(ash::ext::extended_dynamic_state::NAME);
 
         let Features {
             core,
@@ -1263,6 +1291,7 @@ unsafe fn query(
             maintenance5,
             maintenance8,
             pipeline_robustness,
+            extended_dynamic_state,
         } = &mut queried.features;
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut *vulkan11)
@@ -1319,6 +1348,9 @@ unsafe fn query(
         if pipeline_robustness_listed {
             features = features.push_next(&mut *pipeline_robustness);
         }
+        if extended_dynamic_state_listed {
+            features = features.push_next(&mut *extended_dynamic_state);
+        }
         instance.get_physical_device_features2(physical, &mut features);
         *core = features.features;
         vulkan11.p_next = std::ptr::null_mut();
@@ -1341,6 +1373,7 @@ unsafe fn query(
         maintenance5.p_next = std::ptr::null_mut();
         maintenance8.p_next = std::ptr::null_mut();
         pipeline_robustness.p_next = std::ptr::null_mut();
+        extended_dynamic_state.p_next = std::ptr::null_mut();
 
         queried.families = instance.get_physical_device_queue_family_properties(physical);
         queried.memory = instance.get_physical_device_memory_properties(physical);
@@ -1471,6 +1504,11 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
     }
     if listed(ash::ext::pipeline_robustness::NAME) && kernel_buffers_fit(device, attachment_reads) {
         for feature in PIPELINE_ROBUSTNESS {
+            *(feature.field)(&mut features) = *(feature.field)(&mut reported);
+        }
+    }
+    if listed(ash::ext::extended_dynamic_state::NAME) {
+        for feature in DYNAMIC_STATE_EPILOGS {
             *(feature.field)(&mut features) = *(feature.field)(&mut reported);
         }
     }
