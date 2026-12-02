@@ -403,6 +403,7 @@ mod serde_round_trips {
             region_viewports: true,
             push_base: 24,
             word_bound_buffers: BTreeSet::from([slot(Stage::Kernel, SlotClass::Buffer, 2)]),
+            arrayed_fetches: BTreeSet::from([1]),
         });
     }
 
@@ -520,6 +521,7 @@ mod serde_round_trips {
             writes_depth: true,
             reads_barycentric_coord: true,
             reads_primitive_id: true,
+            interpolates_at_sample: true,
             fragment_writes_memory: true,
             color_outputs: 0b101,
             sample_mask: Some(0b1001),

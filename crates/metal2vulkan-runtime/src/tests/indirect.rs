@@ -70,10 +70,12 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
     Draws {
         buffers: Vec::new(),
         textures: Vec::new(),
+        usages: Vec::new(),
         storage_reads: Vec::new(),
         formatless: Vec::new(),
         own_pixel: Vec::new(),
         fetched: Vec::new(),
+        arrays: 0,
         bicubic: Vec::new(),
         levels: Vec::new(),
         bindings: Vec::new(),
@@ -83,6 +85,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
         writes_memory: false,
         push_len: 128,
         fields,
+        offsets: None,
         blocks: [None, None],
         first_instance_zero: false,
         patches: false,
@@ -1478,7 +1481,7 @@ mod on_device {
             // are queried with the execution's pipeline).
             let clamped = Raster {
                 clamp: true,
-                lines: false,
+                ..Raster::default()
             };
             let other = ok(
                 name,

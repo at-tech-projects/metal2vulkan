@@ -5,6 +5,7 @@ mod alpha_test;
 mod argument_sampling;
 mod argument_tier;
 mod arrays;
+mod attachment_views;
 mod barycentrics;
 mod bicubic;
 mod bicubic_draw;
@@ -22,6 +23,7 @@ mod completion_orders;
 mod compute;
 mod copy_out;
 mod copy_over;
+mod cube_reads;
 mod cube_views;
 mod d3d11;
 mod deep_threadgroups;
@@ -34,7 +36,7 @@ mod depth_stencil_route;
 mod device;
 mod dispatch_tiles;
 mod dma_bufs;
-mod draw;
+pub(crate) mod draw;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod event_values;
 mod export;
@@ -94,6 +96,7 @@ mod opencl_barriers;
 mod opencl_data;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod opencl_kernels;
+mod opencl_lines;
 mod opencl_local;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod opencl_mode;
@@ -105,6 +108,7 @@ mod opengl_mode;
 mod over;
 mod over_aliases;
 mod over_causes;
+mod over_reads;
 mod pass;
 mod patch;
 mod pixel_format_info;
@@ -118,6 +122,7 @@ mod private_arena;
 mod private_sinks;
 mod push_window;
 mod quad_control;
+mod query_only_textures;
 mod raster;
 mod read_write_tier;
 mod readback;
@@ -128,12 +133,14 @@ mod refusal_basis;
 mod render;
 mod resolve;
 mod ring;
+mod sample_positions;
 mod sampler;
 mod sampling;
 mod set_pools;
 mod shadow;
 mod signed_zeros;
 mod sites;
+mod slot_usage;
 mod small_levels;
 mod spill;
 mod srgb_twin;
@@ -145,6 +152,7 @@ mod state_answers;
 mod stencil_export;
 mod storage_element;
 mod storage_levels;
+mod stored_slot_pointers;
 mod subgroup_sizes;
 mod submit_infos;
 mod surface;
@@ -264,6 +272,37 @@ pub(crate) fn keeps_a_blob(name: &str, device: &crate::Device) -> bool {
         println!("{name}: its pipeline cache data begins with no header, so it keeps no blob");
     }
     kept
+}
+
+/// Whether the driver of `physical` keeps what a pipeline creation compiles in its pipeline
+/// cache: on a device on no cache directory, `make` makes a pipeline, and the cache's data grew.
+/// A driver may keep nothing there, its data staying the header alone, as lavapipe of Mesa 26.0
+/// does: then the runtime has nothing to write to a blob, a stage fill's cache data makes no
+/// pipeline, and this is printed.
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+pub(crate) fn keeps_creations(
+    name: &str,
+    physical: &crate::PhysicalDevice,
+    make: impl FnOnce(&crate::Device),
+) -> bool {
+    let device = crate::Device::new(physical, crate::DeviceOptions::default())
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+    let core = device.core();
+    crate::tests::command::on_device::within("the seed", || core.caches.is_seeded());
+    let len = || {
+        // SAFETY: the device is the caches'.
+        unsafe { core.caches.data(&core.device) }.map_or(0, |data| data.len())
+    };
+    let before = len();
+    make(&device);
+    let after = len();
+    if after <= before {
+        println!(
+            "{name}: its pipeline cache keeps nothing of a creation ({before} bytes of data before \
+             it, {after} after), so it writes no blob"
+        );
+    }
+    after > before
 }
 
 /// Each physical device of the device cfg's kind the loader lists, with its name: CPU devices

@@ -942,7 +942,7 @@ pub(crate) const KEPT_ENTRY_BYTES: u64 = 64 << 20;
 /// The most module decodes one [`StageEntries`] keeps, whatever their sizes: a render creation's
 /// three stages and one more, which is the window a sweep of states, or a library's entries
 /// compiled in turn, asks over.
-const KEPT_DECODES: usize = 4;
+pub(crate) const KEPT_DECODES: usize = 4;
 
 /// The most bytes of module decodes one [`StageEntries`] keeps: 32 MiB, each decode counted as
 /// the ledger bytes decoding it held. Half the entries' room, and a sixteenth of one
@@ -1064,6 +1064,13 @@ impl StageEntries {
                 k.bytes + k.decode_bytes,
             )
         })
+    }
+
+    /// The plain answers it holds now, which fall as the least recently used go.
+    #[cfg(test)]
+    pub(crate) fn answers_held(&self) -> u64 {
+        let kept = self.kept.lock();
+        kept.as_ref().map_or(0, |k| k.answers.len() as u64)
     }
 
     /// How many module decodes it has read of bitcode, and how many asks copied a decode an
@@ -2943,14 +2950,11 @@ fn analyze_one(r: &Request<'_>, p: &DeviceProfile, m: &mut Meter) -> Result<Anal
     } = ordered_entry(r, p, m)?;
     color_inputs_attached(&spec, r.inputs)?;
     let inputs = lower_inputs(&spec, r.inputs, p, m)?;
-    // A partial threadgroups variant runs a direct `dispatchThreads` on subgroups, whose
-    // invocations past the grid it walks: none of the other forms, and no emulated simdgroups. It
-    // is refused first, so the variant asked with another form is refused as itself.
+    // A partial threadgroups variant runs a direct `dispatchThreads`, whose invocations past the
+    // grid it walks: none of the other forms. It is refused first, so the variant asked with
+    // another form is refused as itself.
     if inputs.partial_threadgroups
-        && (inputs.flat_grid
-            || inputs.folded_groups
-            || inputs.replay_bindings
-            || inputs.emulated_simdgroups)
+        && (inputs.flat_grid || inputs.folded_groups || inputs.replay_bindings)
     {
         return Err(Unsupported::not_implemented(Feature::PartialThreadgroups).into());
     }

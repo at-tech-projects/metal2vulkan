@@ -5,9 +5,10 @@
 //! height), and every texture over a plane a view of that plane's texture at the texture's own
 //! index. The surface is waited for at its ready point (`rt::Surface::wait_until_ready`) once it is
 //! made, as the consumer waits before the other API's first write into it, so a picture lands
-//! only after its planes' images left the undefined layout. A picture landed
-//! (`m2v.externalWriteDone`) is the surface's acquire
-//! (`rt::Surface::external_writes_done`). The stream holds no bytes of the pictures (the buffer is
+//! only after its making (its planes' images out of the undefined layout and released to the other
+//! API). A picture landed (`m2v.externalWriteDone`) is the surface's mark
+//! (`rt::Surface::external_writes_done`); each submission that uses the planes acquires and
+//! releases them itself. The stream holds no bytes of the pictures (the buffer is
 //! Private, and another API wrote it), so the play writes none: what the textures read is the
 //! surface's memory as it is, as the recorded buffer's was. The buffer stays, and the textures
 //! read nothing of it.
@@ -76,7 +77,18 @@ impl VideoHandle {
         }
     }
 
-    pub(super) fn name(self) -> &'static str {
+    /// The handle's name as an exported surface's record states it (`m2v.newExportedSurface`):
+    /// `DmaBuf`, `OpaqueFd` or `OpaqueWin32`.
+    pub fn record_name(self) -> &'static str {
+        match self {
+            VideoHandle::DmaBuf => "DmaBuf",
+            VideoHandle::OpaqueFd => "OpaqueFd",
+            VideoHandle::OpaqueWin32 => "OpaqueWin32",
+        }
+    }
+
+    /// `dma-buf`, `opaque-fd` or `opaque-win32`.
+    pub fn name(self) -> &'static str {
         match self {
             VideoHandle::DmaBuf => "dma-buf",
             VideoHandle::OpaqueFd => "opaque-fd",
@@ -245,6 +257,7 @@ impl NewRuntime {
         };
         let made = self.texture_or_substitute(call, d.usage, d, make)?;
         self.videos.counts.textures += 1;
+        self.exported.share(call.result);
         Ok(Some(made))
     }
 
@@ -296,6 +309,9 @@ impl NewRuntime {
         // The consumer's ready point: the other API writes the surface only once its planes'
         // images moved out of the undefined layout, a move that may discard the memory's bytes.
         surface.wait_until_ready().map_err(failed(call))?;
+        // That wait had the making's submission go (`exported`, the hand-overs' inputs).
+        self.exported.making();
+        self.exported.carried();
         match export.form {
             rt::SurfaceForm::InPlace => self.videos.counts.in_place += 1,
             rt::SurfaceForm::Copy(why) => {
@@ -325,6 +341,7 @@ impl NewRuntime {
         };
         video.surface.external_writes_done().map_err(failed(call))?;
         self.videos.counts.acquires += 1;
+        self.exported.handed();
         Ok(None)
     }
 }

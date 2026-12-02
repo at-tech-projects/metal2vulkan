@@ -545,6 +545,10 @@ pub(crate) enum Gauge {
     ResolveImages,
     /// [`Gauges::resolve_image_bytes`].
     ResolveImageBytes,
+    /// [`Gauges::plane_stand_ins`].
+    PlaneStandIns,
+    /// [`Gauges::plane_stand_in_bytes`].
+    PlaneStandInBytes,
     /// [`Gauges::textures_copied_over`].
     TexturesCopiedOver,
     /// [`Gauges::timestamp_pools`].
@@ -876,6 +880,10 @@ struct Atomics {
     attachment_read_copy_bytes: AtomicU64,
     resolve_copies: AtomicU64,
     resolve_copy_bytes: AtomicU64,
+    plane_copies_in: AtomicU64,
+    plane_copy_in_bytes: AtomicU64,
+    plane_copies_out: AtomicU64,
+    plane_copy_out_bytes: AtomicU64,
     attachment_loop_reads: AtomicU64,
     unslotted_attachment_reads: AtomicU64,
     allocations_freed: AtomicU64,
@@ -969,6 +977,8 @@ struct Atomics {
     shadow_bytes: AtomicU64,
     resolve_images: AtomicU64,
     resolve_image_bytes: AtomicU64,
+    plane_stand_ins: AtomicU64,
+    plane_stand_in_bytes: AtomicU64,
     textures_copied_over: AtomicU64,
     timestamp_pools: AtomicU64,
     occlusion_pools: AtomicU64,
@@ -1645,6 +1655,21 @@ impl Counters {
         a.bytes_copied.fetch_add(bytes, Relaxed);
     }
 
+    /// A copy between a marked surface plane and its stand-in, of `bytes`, into the stand-in
+    /// (`into`) as a pass begins or out of it as the pass ends ([`Metrics::plane_copies_in`],
+    /// [`Metrics::plane_copies_out`] and their bytes), which counts in [`Metrics::bytes_copied`]
+    /// too.
+    pub(crate) fn plane_copied(&self, into: bool, bytes: u64) {
+        let a = &self.atomics;
+        let (copies, sum) = match into {
+            true => (&a.plane_copies_in, &a.plane_copy_in_bytes),
+            false => (&a.plane_copies_out, &a.plane_copy_out_bytes),
+        };
+        copies.fetch_add(1, Relaxed);
+        sum.fetch_add(bytes, Relaxed);
+        a.bytes_copied.fetch_add(bytes, Relaxed);
+    }
+
     /// A copy of what a pass resolved into a resolve image, of `bytes`
     /// ([`Metrics::resolve_copies`], [`Metrics::resolve_copy_bytes`]), which counts in
     /// [`Metrics::bytes_copied`] too.
@@ -1873,6 +1898,8 @@ impl Counters {
             Gauge::ShadowBytes => &a.shadow_bytes,
             Gauge::ResolveImages => &a.resolve_images,
             Gauge::ResolveImageBytes => &a.resolve_image_bytes,
+            Gauge::PlaneStandIns => &a.plane_stand_ins,
+            Gauge::PlaneStandInBytes => &a.plane_stand_in_bytes,
             Gauge::TexturesCopiedOver => &a.textures_copied_over,
             Gauge::TimestampPools => &a.timestamp_pools,
             Gauge::OcclusionPools => &a.occlusion_pools,
@@ -2168,6 +2195,10 @@ impl Counters {
             attachment_read_copy_bytes: a.attachment_read_copy_bytes.load(Relaxed),
             resolve_copies: a.resolve_copies.load(Relaxed),
             resolve_copy_bytes: a.resolve_copy_bytes.load(Relaxed),
+            plane_copies_in: a.plane_copies_in.load(Relaxed),
+            plane_copy_in_bytes: a.plane_copy_in_bytes.load(Relaxed),
+            plane_copies_out: a.plane_copies_out.load(Relaxed),
+            plane_copy_out_bytes: a.plane_copy_out_bytes.load(Relaxed),
             attachment_loop_reads: a.attachment_loop_reads.load(Relaxed),
             unslotted_attachment_reads: a.unslotted_attachment_reads.load(Relaxed),
             allocations_freed: a.allocations_freed.load(Relaxed),
@@ -2293,6 +2324,8 @@ impl Counters {
             shadow_bytes: a.shadow_bytes.load(Relaxed),
             resolve_images: a.resolve_images.load(Relaxed),
             resolve_image_bytes: a.resolve_image_bytes.load(Relaxed),
+            plane_stand_ins: a.plane_stand_ins.load(Relaxed),
+            plane_stand_in_bytes: a.plane_stand_in_bytes.load(Relaxed),
             textures_copied_over: a.textures_copied_over.load(Relaxed),
             timestamp_pools: a.timestamp_pools.load(Relaxed),
             occlusion_pools: a.occlusion_pools.load(Relaxed),
@@ -2534,9 +2567,10 @@ pub struct Metrics {
     /// feedback layout, one at a draw that reads an attachment after a memory barrier owed to it,
     /// and two around the copies a draw that reads an attachment makes into its image's shadow
     /// ([`attachment_read_copies`](Self::attachment_read_copies)), or the clear of the shadow
-    /// that stands for a copy of what its pass cleared, one for each acquire of an exported
-    /// block ([`external_acquires`](Self::external_acquires)), and one for each release of one
-    /// ([`external_releases`](Self::external_releases)). Any other draw takes none. An upload
+    /// that stands for a copy of what its pass cleared. Any other draw takes none. The hand-overs
+    /// of memory another API shares are the runtime's own command buffers' barriers
+    /// ([`external_acquires`](Self::external_acquires),
+    /// [`external_releases`](Self::external_releases)). An upload
     /// adds one where it moves new textures' images to their home layouts, one more after the
     /// zeroing of those it zeroes ([`texture_clear_barriers`](Self::texture_clear_barriers)), two
     /// around each copy between a texture's image and the staging region or a named buffer
@@ -2582,7 +2616,8 @@ pub struct Metrics {
     /// reached indirect argument reads, whatever buffer was written.
     pub dispatch_indirect_barriers: u64,
     /// Of those, the ones for an access through an address outside every resource: a read after
-    /// a write, a write after any access, or the barrier such a write owes the next dispatch.
+    /// a write, a write after any access, a write of a resource after such a read, or the barrier
+    /// such a write owes the next dispatch.
     pub dispatch_unbound_barriers: u64,
     /// Of those, the ones before each piece of a dispatch split for its Private-arena slots but
     /// the first in a block taken new: the piece reuses slots an earlier command may have used.
@@ -2601,7 +2636,8 @@ pub struct Metrics {
     /// copy-ins: new textures' moves home and those after their zeroing
     /// ([`texture_clear_barriers`](Self::texture_clear_barriers)), the two around each staging copy
     /// (`replaceRegion` and `getBytes`), a heap texture's move before a host write, the acquires of
-    /// exported blocks and surfaces, Direct3D 11 planes' hand-overs, those between zero fills that
+    /// exported blocks and surfaces, an exported surface's planes' moves at its making, before its
+    /// release, Direct3D 11 planes' hand-overs, those between zero fills that
     /// meet, a new indirect command buffer's, the two around each side of the copies of textures
     /// over a buffer an upload or a copy-in carries, each upload's end, and a copy-in's where it
     /// copies no texture.
@@ -2611,14 +2647,19 @@ pub struct Metrics {
     /// read's shadow copies or the clear of its shadow, an execution count's, heap textures'
     /// moves), the two around each side of the copies between a texture over a buffer and its
     /// image of its own in a command buffer, heap textures' moves before a command or ahead of a
-    /// segment, and each release of a block or a surface to another API.
+    /// segment, each release of a block or a surface to another API, and the move of a pass's
+    /// plane stand-ins to the attachment layout after their copies in
+    /// ([`plane_copies_in`](Self::plane_copies_in)).
     pub other_barriers: u64,
     /// Bytes the runtime copied for a call: `replace_region` and `get_bytes` staging, the copies
     /// between a texture over a buffer and its image of its own
     /// ([`over_copy_bytes`](Self::over_copy_bytes)), the copies of attachments' images into their
-    /// shadows ([`attachment_read_copy_bytes`](Self::attachment_read_copy_bytes)), and the copies of
-    /// resolve images into buffers ([`resolve_copy_bytes`](Self::resolve_copy_bytes)). A blit's own
-    /// copy, and a synchronize's, is the program's and is not counted.
+    /// shadows ([`attachment_read_copy_bytes`](Self::attachment_read_copy_bytes)), the copies of
+    /// resolve images into buffers ([`resolve_copy_bytes`](Self::resolve_copy_bytes)), and the
+    /// copies between marked surface planes and their stand-ins
+    /// ([`plane_copy_in_bytes`](Self::plane_copy_in_bytes),
+    /// [`plane_copy_out_bytes`](Self::plane_copy_out_bytes)). A blit's own copy, and a
+    /// synchronize's, is the program's and is not counted.
     pub bytes_copied: u64,
     /// Bytes of new buffers zeroed: [`Device::new_buffer`](crate::Device::new_buffer)'s from its
     /// `zero_from` to the buffer's end, and a Managed buffer's device copy's past its copied bytes
@@ -2962,14 +3003,18 @@ pub struct Metrics {
     /// Compiled contents, compute or render, a state's make dropped because an equal one landed
     /// in the device's map of contents first; the state takes the map's. No Metal counterpart.
     pub kernel_makes_dropped: u64,
-    /// Writes of the pipeline cache's data over the device's blob skipped because the data was
+    /// Writes of the pipeline cache's data over the device's blob skipped: because the data was
     /// past the bound of 128 MiB, as at the device's teardown where the cache grew past it after
-    /// the reaper's last look: the blob keeps what it held, and a later device seeds from that.
-    /// Metal has no counterpart.
+    /// the reaper's last look, or because a quiesce's deadline passed before the reaper's last
+    /// write began: a creation still ran, which that write waits for until the deadline, or the
+    /// quiesce's earlier waits took the time ([`Device::quiesce`](crate::Device::quiesce)). Past the
+    /// deadline before it takes the pipeline cache's lock, the write is counted without the
+    /// cache's size read, so whether or not the cache changed. The blob keeps what it held, and a
+    /// later device seeds from that. Metal has no counterpart.
     pub pipeline_cache_writes_skipped: u64,
     /// Bytes written to the cache directory ([`DeviceOptions::pipeline_cache_dir`]): lowered
     /// kernels, and the device's pipeline cache blob each time it is written: once creation is
-    /// quiet where the cache grew by more than an eighth since the last write, and at the
+    /// quiet where the cache's size at least doubled since the last write, and at the
     /// device's drop where it changed.
     ///
     /// [`DeviceOptions::pipeline_cache_dir`]: crate::DeviceOptions::pipeline_cache_dir
@@ -3040,6 +3085,22 @@ pub struct Metrics {
     pub resolve_copies: u64,
     /// The bytes of those copies, which count in [`bytes_copied`](Self::bytes_copied) too.
     pub resolve_copy_bytes: u64,
+    /// Copies of a marked surface plane into its stand-in, which Metal does not make: one for each
+    /// colour attachment of a pass that mixes a plane whose `LINEAR` tiling renders only through
+    /// `VK_FORMAT_FEATURE_2_LINEAR_COLOR_ATTACHMENT_BIT_NV` with another attachment and loads it
+    /// (`LoadAction::Load`), of the pass's render area as the pass begins. The stand-ins are
+    /// [`Gauges::plane_stand_ins`]; a device whose `LINEAR` tiling renders the plane's format
+    /// makes none.
+    pub plane_copies_in: u64,
+    /// The bytes of those copies, which count in [`bytes_copied`](Self::bytes_copied) too.
+    pub plane_copy_in_bytes: u64,
+    /// Copies of a marked surface plane's stand-in into the plane, which Metal does not make: one
+    /// for each colour attachment of such a pass whose store action stores (all but `DontCare`),
+    /// and for each resolve of such a pass into a plane, of the pass's render area as the pass
+    /// ends.
+    pub plane_copies_out: u64,
+    /// The bytes of those copies, which count in [`bytes_copied`](Self::bytes_copied) too.
+    pub plane_copy_out_bytes: u64,
     /// Draws that read an attachment of their own pass through the attachment feedback loop, a
     /// fragment function's colour read (`[[color(n)]]`) or a texture argument over the
     /// attachment: each with the image in the feedback layout, after the barrier that moved it
@@ -3247,25 +3308,26 @@ pub struct Metrics {
     /// value, the order Vulkan defines for what the guest then reads; this counts a driver whose
     /// counter runs ahead of its wait.
     pub waits_behind_counter: u64,
-    /// Acquires of another API's writes into exported blocks recorded
-    /// ([`Block::external_writes_done`](crate::Block::external_writes_done)) and into exported
-    /// surfaces ([`Surface::external_writes_done`](crate::Surface::external_writes_done), and an
-    /// in-place surface's buffer at the [`Surface::buffer`](crate::Surface::buffer) call that
-    /// makes it): one barrier each, in the upload, also counted in [`barriers`](Self::barriers).
-    /// Also one for each texture in place over a buffer in a dma-buf's import
-    /// (`Device::import_dma_buf`, on Unix), whose move home acquires its image and the buffer's
-    /// range under it from the foreign queue family, in the barrier of the upload's moves home.
-    /// Also one for each `vkQueueSubmit2` that uses a Direct3D 11 plane
-    /// ([`d3d11_plane_submissions`](Self::d3d11_plane_submissions)), in a command buffer of its
-    /// own.
+    /// Acquires of memory another API shares, one for each `vkQueueSubmit2` whose command buffers
+    /// or uploads use any (an exported block, an exported surface's planes in place or its buffer,
+    /// a Direct3D 11 plane, `Device::import_d3d11_surface` on Windows): one barrier of everything
+    /// the call uses of it, from the other API's queue family, in a command buffer of the
+    /// runtime's own ahead of everything in the call, after a global barrier from and to every
+    /// stage; both counted in [`barriers`](Self::barriers). A group sent member by member acquires
+    /// in each of its calls that uses any. Also one for each texture in place over a buffer in a
+    /// dma-buf's import (`Device::import_dma_buf`, on Unix), whose move home acquires its image
+    /// and the buffer's range under it from the foreign queue family, in the barrier of the
+    /// upload's moves home. No Metal counterpart: an IOSurface needs no hand-over between APIs.
     pub external_acquires: u64,
-    /// Releases of exported blocks and surfaces to another API recorded
-    /// ([`BlitCommandEncoder::release_to_external`](crate::BlitCommandEncoder::release_to_external),
-    /// [`BlitCommandEncoder::release_surface_to_external`](crate::BlitCommandEncoder::release_surface_to_external)):
-    /// one barrier each, in the command buffer's work, also counted in
-    /// [`barriers`](Self::barriers). Also one for each `vkQueueSubmit2` that uses a Direct3D 11
-    /// plane ([`d3d11_plane_submissions`](Self::d3d11_plane_submissions)), in a command buffer of
-    /// its own.
+    /// Releases of memory another API shares: one for each `vkQueueSubmit2` that acquired it
+    /// ([`external_acquires`](Self::external_acquires)), one barrier of what it acquired, in a
+    /// command buffer of the runtime's own after everything in the call, which takes the call's
+    /// last signals; and one for each submission that carries the making of exported memory
+    /// ([`Device::new_exported_block`](crate::Device::new_exported_block),
+    /// [`Device::new_exported_surface`](crate::Device::new_exported_surface)), one barrier of
+    /// what was made, a plane's first move out of the undefined layout among it, in a command
+    /// buffer at the submission's head, ahead of any acquire. Each counted in
+    /// [`barriers`](Self::barriers). No Metal counterpart, as above.
     pub external_releases: u64,
     /// `vkQueueSubmit2` calls whose command buffers keep a plane of a Direct3D 11 surface
     /// (`Device::import_d3d11_surface`, on Windows), or whose uploads copy into or out of one:
@@ -3306,10 +3368,12 @@ pub struct Metrics {
     /// address went out; 0 where none went out, as for a surface's block in the copy form whose
     /// buffer's address nothing read.
     pub exported_blocks_addressed: u64,
-    /// Waits of surfaces made in place for the submission that moves their planes to the general
-    /// layout ([`Surface::wait_until_ready`](crate::Surface::wait_until_ready)), on the
-    /// consumer's thread: one per call. The make
-    /// ([`Device::new_exported_surface`](crate::Device::new_exported_surface)) waits for none.
+    /// Waits for the submission that carries the making of an exported surface or block
+    /// ([`Surface::wait_until_ready`](crate::Surface::wait_until_ready),
+    /// [`Block::wait_until_ready`](crate::Block::wait_until_ready)), on the consumer's thread:
+    /// one per call that waits (a Direct3D 11 import's waits for nothing). The makes
+    /// ([`Device::new_exported_surface`](crate::Device::new_exported_surface),
+    /// [`Device::new_exported_block`](crate::Device::new_exported_block)) wait for none.
     pub surface_waits: u64,
     /// The nanoseconds of [`host_time`](crate::host_time) the surface waits took, in total.
     pub surface_wait_nanos: u64,
@@ -3317,9 +3381,9 @@ pub struct Metrics {
     /// difference of two reads does not apply to it.
     pub surface_wait_max_nanos: u64,
     /// The runtime's submissions the surface waits waited for, in total: at each wait's start,
-    /// those of the device not yet complete, through the one that moves the planes, which is
+    /// those of the device not yet complete, through the one that carries the making, which is
     /// among them unless it had completed before the wait began (a submission made after the
-    /// make, for any command buffer, takes the moves). Another API's work is not counted: a wait
+    /// make, for any command buffer, takes the making). Another API's work is not counted: a wait
     /// much longer than these submissions' GPU times waited behind work the runtime did not
     /// submit.
     pub surface_wait_submissions: u64,
@@ -3451,7 +3515,10 @@ pub struct Metrics {
     /// placement and vacating of an index takes; no bytes.
     pub texture_place_lock_waits: Timed,
     /// Each wait for the submit side's work lock of a new texture's or shadow's entry, or an
-    /// acquired drawable's, in the next commit's upload, which moves it to its home layout; no
+    /// acquired drawable's, in the next commit's upload, which moves it to its home layout, and
+    /// of an exported block's or surface's, which owes its making there
+    /// ([`Device::new_exported_block`](crate::Device::new_exported_block),
+    /// [`Device::new_exported_surface`](crate::Device::new_exported_surface): one a make); no
     /// bytes.
     pub home_lock_waits: Timed,
     /// Each `vkCreateImage` of a texture's or a shadow's make and of an exported surface's
@@ -3630,8 +3697,10 @@ pub struct Gauges {
     /// with its shader modules and their `VkPipeline`s, shared by every state of that content.
     /// One lives while a state or the device's map of contents holds it.
     pub render_contents: u64,
-    /// The image views textures keep for render passes: one for each level and slice a pass
-    /// rendered into, freed with the texture.
+    /// The image views textures keep for render passes: one for each level, first slice and
+    /// layer count a pass rendered into, freed with the texture. A texture keeps at most one for
+    /// each level and slice (each depth plane of a 3D texture's levels) and one more a level; past
+    /// that, a new one first frees the least recently used one no command buffer in flight holds.
     pub attachment_views: u64,
     /// Command buffers not yet retired.
     pub command_buffers: u64,
@@ -3715,6 +3784,14 @@ pub struct Gauges {
     pub resolve_images: u64,
     /// The bytes of the resolve images' memory.
     pub resolve_image_bytes: u64,
+    /// Plane stand-ins: optimal images a pass that mixes a surface plane whose `LINEAR` tiling
+    /// renders only through `VK_FORMAT_FEATURE_2_LINEAR_COLOR_ATTACHMENT_BIT_NV` with another
+    /// attachment renders or resolves into in the plane's place, at most one for each format of
+    /// the plane, made at the first such pass and freed with the plane
+    /// ([`Metrics::plane_copies_in`], [`Metrics::plane_copies_out`]).
+    pub plane_stand_ins: u64,
+    /// The bytes of the plane stand-ins' memory.
+    pub plane_stand_in_bytes: u64,
     /// Textures over a buffer the runtime holds in an image of their own, where the device's
     /// linear image does not take the texture or the buffer's bytes are imported
     /// ([`Buffer::new_texture`](crate::Buffer::new_texture)): the copies between them and their

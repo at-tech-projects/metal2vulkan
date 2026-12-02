@@ -8,9 +8,10 @@
 //! copy's writes are visible to every later command through any resource over the same bytes (a
 //! heap's aliases), not through the image alone. Nothing is copied but the region Metal names.
 //! Regions whose bytes meet, of one level and slice or of two textures in place over one buffer,
-//! are the one exception to one command: slabs, one `vkCmdCopyImage` each, an execution barrier
-//! between two ([`Slabs`]). Memory a texture placed in a heap shares with the other side is in no
-//! order a copy command keeps (`Gap::OverlappingCopy`).
+//! are the one exception to one command: slabs along one axis, or rows one at a time each cut
+//! across, one `vkCmdCopyImage` each, an execution barrier between two ([`Slabs`]). Memory a
+//! texture placed in a heap shares with the other side is in no order a copy command keeps
+//! (`Gap::OverlappingCopy`).
 //!
 //! A copy between a buffer and a texture is the same: `vkCmdCopyBufferToImage` or
 //! `vkCmdCopyImageToBuffer` against the bytes shaders reach (the buffer's range of its block, or a
@@ -44,10 +45,8 @@ use crate::error::{Error, Gap, Refusal};
 use crate::fence::Fence;
 use crate::hazard::Access;
 use crate::indirect::{reset_regions, IndirectCommandBuffer};
-use crate::memory::Own;
 use crate::over::Reached;
 use crate::record::{memory_barrier, Reach};
-use crate::surface::Surface;
 use crate::texture::{
     copy_unit, place, BytesPlace, CopyUnit, Placed, Region, Rows, Texture, TextureDescriptor,
     TextureObject,
@@ -117,9 +116,7 @@ enum Way {
 /// A copy runs after every earlier command of its command buffer, and every later command runs
 /// after it, with the writes on either side visible across it: a blit needs no hazard tracking of
 /// its own and leaves none for the encoders after it. Each texture's level and slice leaves its
-/// home layout for the copy and comes back in the same call; no element of set 1 is rewritten. A
-/// release to another API ([`release_to_external`](Self::release_to_external)) leaves the barrier
-/// after it owed.
+/// home layout for the copy and comes back in the same call; no element of set 1 is rewritten.
 ///
 /// Owned: one thread encodes at a time. Dropping it ends it, as
 /// [`end_encoding`](Self::end_encoding) does.
@@ -183,14 +180,20 @@ impl BlitCommandEncoder {
     /// row to each source row on its bytes: in rows along y, in whole texels along x), so that its
     /// two regions share no byte, one `vkCmdCopyImage` a slab and the far end of the shift first,
     /// an execution barrier between two slabs. The axis is the one of fewest slabs; a shift of one
-    /// texel takes one slab a texel. Two textures over one buffer whose regions are the same bytes
-    /// copy nothing. The command buffer keeps both textures until it retires.
+    /// texel takes one slab a texel. Rows of two textures over one buffer that no cut along one
+    /// axis orders (a destination row across the end of its own source row and the start of the
+    /// next, or rows of two pitches) go one at a time, each before every row whose source its
+    /// destination lies on, and a row that meets its own source is cut across as above. Two
+    /// textures over one buffer whose regions are the same bytes copy nothing, and so does a row
+    /// on its own bytes. The command buffer keeps both textures until it retires.
     ///
     /// Err: [`Refusal::OtherDevice`] for another device's texture; [`Refusal::TextureRegion`] for
     /// a level, slice or region outside either texture or off its format's block grid;
     /// [`Refusal::TextureCopyMismatch`]; [`Gap::TextureCopy`]; [`Gap::OverlappingCopy`], counted,
-    /// for regions of two textures over one buffer whose bytes meet where no axis cuts them so,
-    /// and for two textures whose memory meets where one is placed in a heap
+    /// for regions of two textures over one buffer whose rows meet where neither a cut along one
+    /// axis nor rows one at a time order them (one destination row on a source row before its own
+    /// and another on one after its own), and for two textures whose memory meets where one is
+    /// placed in a heap
     /// ([`Device::new_heap_texture`](crate::Device::new_heap_texture)); [`Error::Vulkan`] where the
     /// command buffer cannot record.
     pub fn copy_from_texture(
@@ -222,6 +225,8 @@ impl BlitCommandEncoder {
             let pixel_format = sides.0.descriptor.pixel_format;
             return Err(Error::Unsupported(Gap::OverlappingCopy { pixel_format }));
         }
+        // The copy's segment marks what it does, in a new one past a signal.
+        building.open_segment()?;
         building.keep_texture(source);
         building.keep_texture(destination);
         building.wrote_texture_managed(destination);
@@ -330,16 +335,20 @@ impl BlitCommandEncoder {
     /// those shaders reach: its device copy, where the device keeps one. A texture in place over
     /// those bytes ([`Buffer::new_texture`]) whose rows meet the region's, which Metal leaves
     /// undefined, copies as [`copy_from_texture`](Self::copy_from_texture) copies two textures over
-    /// one buffer whose bytes meet: in slabs, as from the source before the copy; the region on
-    /// its own texels copies nothing. Into a 32-bit float depth it carries
+    /// one buffer whose bytes meet: in slabs, or rows one at a time, as from the source before the
+    /// copy; the region on its own texels copies nothing. An exported surface's plane in place
+    /// ([`Device::new_exported_surface`](crate::Device::new_exported_surface)) lies in its
+    /// surface's buffer's bytes ([`Surface::buffer`](crate::Surface::buffer)) so. Into a 32-bit
+    /// float depth it carries
     /// [`Texture::FLOAT_DEPTH_UPLOAD_NOTE`].
     ///
     /// Err: [`Refusal::OtherDevice`] for another device's buffer or texture;
     /// [`Refusal::TextureRegion`]; [`Refusal::BufferCopyLayout`] for a layout Metal's validation
     /// stops; [`Gap::BufferCopyAlignment`] for one no copy command in the floor addresses;
-    /// [`Gap::TextureBytes`]; [`Gap::OverlappingCopy`], counted, for
-    /// rows of a texture in place that meet the region's where no axis cuts them so, and for a
-    /// texture placed in a heap whose memory meets the region's bytes; [`Error::Vulkan`] where the
+    /// [`Gap::TextureBytes`]; [`Gap::OverlappingCopy`], counted, for rows of a texture in place
+    /// that meet the region's where neither a cut along one axis nor rows one at a time order
+    /// them, and for a texture placed in a heap whose memory meets the region's bytes;
+    /// [`Error::Vulkan`] where the
     /// command buffer cannot record.
     pub fn copy_from_buffer(
         &mut self,
@@ -462,6 +471,9 @@ impl BlitCommandEncoder {
         else {
             return Ok(());
         };
+        // The copy's segment marks what it does and takes the copies back owed to it, in a new
+        // one past a signal.
+        building.open_segment()?;
         building.keep(source);
         building.keep(destination);
         // The textures over either device copy go back to it first; the destination's owe their
@@ -548,7 +560,10 @@ impl BlitCommandEncoder {
             len: buffer.length(),
             layout,
         };
-        let side = Side::of(texture).with_option(option)?;
+        let mut side = Side::of(texture).with_option(option)?;
+        // An exported surface's plane in place lies in the surface's buffer's bytes
+        // (`Surface::buffer`).
+        side.rows = side.rows.or_else(|| texture.rows_in(buffer));
         let Some(copy) = buffer_copy(&side, at, size, lies, into_image)? else {
             return Ok(());
         };
@@ -572,6 +587,9 @@ impl BlitCommandEncoder {
     ) -> Result<(), Error> {
         let (core, building) = self.parts();
         let vk_buffer = buffer.device_range().0;
+        // The copies' segment marks what they do and takes the copies back owed to them, in a new
+        // one past a signal.
+        building.open_segment()?;
         building.keep_texture(texture);
         building.keep(buffer);
         // The device copy's textures' copies back go first; a copy into the buffer owes them
@@ -729,6 +747,9 @@ impl BlitCommandEncoder {
         }
         let (vk_buffer, base) = buffer.device_range();
         let (offset, length) = fill_range(base, buffer.length(), range)?;
+        // The fill's segment marks what it does and takes the copies back owed to it, in a new
+        // one past a signal.
+        building.open_segment()?;
         building.keep(buffer);
         let mut backs = Vec::new();
         building.managed_reach(buffer, &mut backs);
@@ -890,6 +911,8 @@ impl BlitCommandEncoder {
         {
             return Err(Error::Unsupported(Gap::MipmapFilter { pixel_format }));
         }
+        // The chain's segment marks what it does, in a new one past a signal.
+        building.open_segment()?;
         building.keep_texture(texture);
         building.wrote_texture_managed(texture);
         // Its levels past the first are written: a heap texture an alias's write left stale
@@ -1130,6 +1153,9 @@ impl BlitCommandEncoder {
                 dst_offset,
                 size: length,
             };
+            // The copy's segment marks what it reaches and takes the copies back owed to it, in a
+            // new one past a signal.
+            building.open_segment()?;
             building.keep(buffer);
             // The textures over the device copy go back to it first (`crate::over`).
             let mut backs = Vec::new();
@@ -1167,167 +1193,6 @@ impl BlitCommandEncoder {
             building.count(Metric::BlitBarriers);
             building.count(Metric::BlitBarriers);
         }
-        Ok(())
-    }
-
-    /// No Metal counterpart: releases `buffer`'s exported block
-    /// ([`Device::new_exported_block`](crate::Device::new_exported_block)) to the other API, which
-    /// reads the block once this command buffer has completed: what its commands wrote (a video
-    /// encoder that reads the frames a blit wrote, for one), or what the other API wrote before
-    /// and the commands only read (a decoder that reads a reference picture again). The consumer
-    /// calls it after the encoder's last command that uses the block, and has the other API read
-    /// the block after its own wait on the command buffer's completion.
-    ///
-    /// The call records the whole block's release from the runtime's queue family to the other
-    /// API's (`VK_QUEUE_FAMILY_EXTERNAL` for an opaque handle, `VK_QUEUE_FAMILY_FOREIGN_EXT` for
-    /// a dma-buf) into this command buffer, after every command before it, whose writes it makes
-    /// available: one buffer barrier, counted in
-    /// [`Metrics::external_releases`](crate::Metrics::external_releases). It is no submission of
-    /// its own and waits for nothing. A texture over a buffer in the block, in an image of its
-    /// own, is copied back into it first, as before any command that writes the buffer. The
-    /// barrier that orders the release before later commands is owed: the command buffer's next
-    /// command records it, or its end barrier where none follows.
-    ///
-    /// The contract: from the call until the consumer's next write into the block through the
-    /// runtime or the next [`Block::external_writes_done`](crate::Block::external_writes_done),
-    /// the consumer encodes no read of the block (of a buffer in it, or of a texture over one),
-    /// and the runtime reads none of it. That next write, once the other API's reads have
-    /// completed, needs no acquire: Vulkan lets the releasing queue use the block again without
-    /// one, its contents written anew ("It is valid to never call the acquire operation after a
-    /// release, and instead simply start using the resource on any queue (even the releasing
-    /// queue), but the contents should be reinitialized before being read"). Where the other API
-    /// writes the block in between, `external_writes_done` comes before the runtime's commands
-    /// use what it wrote; where it only reads the block and the runtime is to read it again,
-    /// `external_writes_done` comes first too, once those reads have completed: the acquire after
-    /// the release, which keeps the block's bytes.
-    ///
-    /// Err: [`Refusal::OtherDevice`] for another device's buffer; [`Refusal::NotExported`] for
-    /// a buffer whose block is not exported; [`Error::Vulkan`] where the command buffer cannot
-    /// record.
-    pub fn release_to_external(&mut self, buffer: &Buffer) -> Result<(), Error> {
-        let (core, building) = self.parts();
-        if !buffer.is_of(core) {
-            return Err(Error::Refused(Refusal::OtherDevice));
-        }
-        let (block, _) = buffer.held();
-        let Some(Own::Export { handle, .. }) = block.memory.own else {
-            return Err(Error::Refused(Refusal::NotExported {
-                block: block.memory.id,
-            }));
-        };
-        let (whole, _) = block.memory.range(0);
-        building.keep(buffer);
-        // The textures over a buffer in the block go back to it first, as before a write of it.
-        let overs = [(Reached::Buffer(buffer.span()), Access::Write)];
-        building.overs_before(overs, false)?;
-        let command = building.release_command()?;
-        building.overs_after(overs, false);
-        let release = [vk::BufferMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-            .src_queue_family_index(core.family)
-            .dst_queue_family_index(handle.family())
-            .buffer(whole)
-            .offset(0)
-            .size(vk::WHOLE_SIZE)];
-        let dependency = vk::DependencyInfo::default().buffer_memory_barriers(&release);
-        // SAFETY: the command buffer records outside any render pass and keeps the buffer, so its
-        // block, until it retires; the barrier spans the block's own allocation, its buffer's,
-        // and a dma-buf's foreign family is enabled (`Device::new_exported_block`).
-        unsafe { core.device.cmd_pipeline_barrier2(command, &dependency) };
-        building.count(Metric::OtherBarriers);
-        building.count(Metric::ExternalReleases);
-        Ok(())
-    }
-
-    /// No Metal counterpart: releases `surface`
-    /// ([`Device::new_exported_surface`](crate::Device::new_exported_surface)) to the other API,
-    /// which reads its planes once this command buffer has completed: what its commands wrote (a
-    /// video encoder that reads the pictures a pass rendered, for one), or what the other API
-    /// wrote before and the commands only read (a decoder that reads a reference picture again).
-    /// The consumer calls it after the encoder's last command that uses the planes, and has the
-    /// other API read the surface after its own wait on the command buffer's completion.
-    ///
-    /// In place, the call records each plane's image's release from the runtime's queue family to
-    /// the other API's (`VK_QUEUE_FAMILY_EXTERNAL` for an opaque handle,
-    /// `VK_QUEUE_FAMILY_FOREIGN_EXT` for a dma-buf), the general layout kept, and the surface's
-    /// buffer's where [`Surface::buffer`] has made it, its textures over it in images of their own
-    /// copied back into it first, after every command before it: one barrier of the planes and
-    /// the buffer, counted in
-    /// [`Metrics::external_releases`](crate::Metrics::external_releases). In the copy form it is
-    /// the block's release ([`release_to_external`](Self::release_to_external)), the planes'
-    /// images copied back into the block first. The contract is the block's: from the call until
-    /// the consumer's next write into the surface through the runtime or the next
-    /// [`Surface::external_writes_done`](crate::Surface::external_writes_done), the consumer
-    /// encodes no read of its planes. For a Direct3D 11 import (`Device::import_d3d11_surface`,
-    /// on Windows) the call records nothing: each `vkQueueSubmit2` that uses its planes releases
-    /// them itself, after its last command and before its signals
-    /// ([`Metrics::d3d11_plane_submissions`](crate::Metrics::d3d11_plane_submissions)).
-    ///
-    /// Err: [`Refusal::OtherDevice`] for another device's surface; [`Error::Vulkan`] where the
-    /// command buffer cannot record.
-    pub fn release_surface_to_external(&mut self, surface: &Surface) -> Result<(), Error> {
-        if let Some(buffer) = surface.copied() {
-            return self.release_to_external(buffer);
-        }
-        let (core, building) = self.parts();
-        if !surface.is_of(core) {
-            return Err(Error::Refused(Refusal::OtherDevice));
-        }
-        // Each `vkQueueSubmit2` that uses a Direct3D 11 import's planes releases them itself.
-        if surface.handle().is_none() {
-            return Ok(());
-        }
-        for texture in surface.planes() {
-            building.keep_texture(texture);
-        }
-        let buffer = surface.made_buffer();
-        let overs =
-            || (buffer.iter()).map(|buffer| (Reached::Buffer(buffer.span()), Access::Write));
-        if let Some(buffer) = &buffer {
-            building.keep(buffer);
-            // The textures over the buffer go back to it first, as before a write of it.
-            building.overs_before(overs(), false)?;
-        }
-        let command = building.release_command()?;
-        if buffer.is_some() {
-            building.overs_after(overs(), false);
-        }
-        let family = surface.family();
-        let buffers: Vec<vk::BufferMemoryBarrier2<'static>> = (buffer.iter())
-            .map(|buffer| {
-                vk::BufferMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                    .src_queue_family_index(core.family)
-                    .dst_queue_family_index(family)
-                    .buffer(buffer.device_range().0)
-                    .offset(0)
-                    .size(vk::WHOLE_SIZE)
-            })
-            .collect();
-        let releases: Vec<vk::ImageMemoryBarrier2<'static>> = (surface.planes().iter())
-            .map(|texture| {
-                vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                    .old_layout(vk::ImageLayout::GENERAL)
-                    .new_layout(vk::ImageLayout::GENERAL)
-                    .src_queue_family_index(core.family)
-                    .dst_queue_family_index(family)
-                    .image(texture.image())
-                    .subresource_range(texture.whole())
-            })
-            .collect();
-        let dependency = vk::DependencyInfo::default()
-            .image_memory_barriers(&releases)
-            .buffer_memory_barriers(&buffers);
-        // SAFETY: the command buffer records outside any render pass and keeps the planes and the
-        // buffer until it retires; each image is in its home layout, general, between commands,
-        // the buffer spans the surface's memory, and a dma-buf's foreign family is enabled.
-        unsafe { core.device.cmd_pipeline_barrier2(command, &dependency) };
-        building.count(Metric::OtherBarriers);
-        building.count(Metric::ExternalReleases);
         Ok(())
     }
 
@@ -1474,7 +1339,9 @@ impl ImageCopy {
         self.slabs.into_iter().flat_map(move |slabs| {
             slabs.of(self.from).map(move |(start, from)| {
                 let mut to = self.to;
-                to.origin[slabs.axis] += start;
+                for (origin, start) in to.origin.iter_mut().zip(start) {
+                    *origin += start;
+                }
                 vk::ImageCopy {
                     src_subresource: from.layers(self.aspect),
                     src_offset: from.offset(),
@@ -1487,42 +1354,110 @@ impl ImageCopy {
     }
 }
 
-/// The slabs a copy between textures runs as, one copy command each: the region cut across
-/// `axis` into slabs `thickness` texels thick (the last what is left), from the far end of the
-/// axis first where `reversed`. Regions that share no byte copy as one slab. Regions that do are
-/// cut ([`cut`]) no thicker than the least shift between them along an axis every shift points
-/// the same way along, so that each slab's two regions share no byte, on the axis of fewest
-/// slabs; and the slab at the end the shifts point to goes first, so that no slab reads a byte
-/// an earlier one wrote. The copy so gives what reading its source whole before writing gives,
-/// as `memmove` does.
+/// The slabs a copy between textures runs as, one copy command each. Regions that share no byte
+/// copy as one slab. Regions that do are cut ([`cut`]) no thicker than the least shift between
+/// them along an axis every shift points the same way along, so that each slab's two regions
+/// share no byte, on the axis of fewest slabs; and the slab at the end the shifts point to goes
+/// first, so that no slab reads a byte an earlier one wrote. Rows on one buffer that no such cut
+/// orders go one at a time ([`RowSlabs`]). The copy so gives what reading its source whole before
+/// writing gives, as `memmove` does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Slabs {
-    pub(crate) axis: usize,
-    pub(crate) thickness: u32,
-    pub(crate) reversed: bool,
+pub(crate) enum Slabs {
+    /// The region cut across `axis` into slabs `thickness` texels thick (the last what is left),
+    /// from the far end of the axis first where `reversed`.
+    Across {
+        axis: usize,
+        thickness: u32,
+        reversed: bool,
+    },
+    /// The region's rows one at a time, each cut across as its own shift asks.
+    Rows(RowSlabs),
+}
+
+/// Rows of two regions on one buffer whose bytes meet in no order a cut along one axis keeps
+/// ([`row_by_row`]): a destination row across the end of its own source row and the start of the
+/// next, or rows of two pitches. Each row goes before every row whose source its destination
+/// lies on: the last row first where each destination row lies on a source row after its own
+/// (`reversed`), else the first. A row whose destination is its own source's bytes copies
+/// nothing; one whose destination meets its own source is cut across in slabs no wider than the
+/// shift between the two in whole texels, the far end of the shift first, as [`Slabs::Across`]
+/// cuts; any other row is one slab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RowSlabs {
+    reversed: bool,
+    /// The first destination row's first byte less the first source row's.
+    shift: i128,
+    /// What each row on adds to that shift: the destination's pitch less the source's.
+    step: i128,
+    /// A texel's bytes.
+    texel: u64,
+}
+
+impl RowSlabs {
+    /// How row `k` of a region `width` texels wide is cut across: the slabs' thickness in texels
+    /// and whether the far end goes first; `None` for a row whose destination is its own source's
+    /// bytes. A thickness of 0 is a shift of less than a texel, which [`row_by_row`] refuses.
+    fn across(self, k: u32, width: u32) -> Option<(u32, bool)> {
+        let shift = self.shift + i128::from(k) * self.step;
+        let row = i128::from(width) * i128::from(self.texel);
+        match shift {
+            0 => None,
+            _ if shift.abs() >= row => Some((width, false)),
+            _ => {
+                let thickness = shift.unsigned_abs() / u128::from(self.texel);
+                Some((u32::try_from(thickness).unwrap_or(width), shift > 0))
+            }
+        }
+    }
 }
 
 impl Slabs {
-    /// `placed` cut into its slabs, in the order they run: each one's first texel along the axis
-    /// from the region's, and its region.
-    fn of(self, placed: Placed) -> impl Iterator<Item = (u32, Placed)> {
-        let Slabs {
-            axis,
-            thickness,
-            reversed,
-        } = self;
-        let extent = placed.size[axis];
-        let count = extent.div_ceil(thickness);
-        (0..count).map(move |n| {
-            let start = thickness
-                * match reversed {
-                    true => count - 1 - n,
-                    false => n,
-                };
-            let mut slab = placed;
-            slab.origin[axis] += start;
-            slab.size[axis] = thickness.min(extent - start);
-            (start, slab)
+    /// `placed` cut into its slabs, in the order they run: each one's first texel from the
+    /// region's, and its region.
+    fn of(self, placed: Placed) -> impl Iterator<Item = ([u32; 3], Placed)> {
+        let (parts, last_first) = match self {
+            Slabs::Across { .. } => (1, false),
+            Slabs::Rows(rows) => (placed.size[1], rows.reversed),
+        };
+        (0..parts).flat_map(move |n| {
+            let (base, part, across) = match self {
+                Slabs::Across {
+                    axis,
+                    thickness,
+                    reversed,
+                } => ([0; 3], placed, Some((axis, thickness, reversed))),
+                Slabs::Rows(rows) => {
+                    let k = match last_first {
+                        true => parts - 1 - n,
+                        false => n,
+                    };
+                    let mut row = placed;
+                    row.origin[1] += k;
+                    row.size[1] = 1;
+                    let across = rows.across(k, placed.size[0]);
+                    let across = across.map(|(thickness, reversed)| (0, thickness, reversed));
+                    ([0, k, 0], row, across)
+                }
+            };
+            let (axis, thickness, reversed) = across.unwrap_or((0, 1, false));
+            let extent = part.size[axis];
+            let count = match across {
+                Some(_) => extent.div_ceil(thickness),
+                None => 0,
+            };
+            (0..count).map(move |m| {
+                let start = thickness
+                    * match reversed {
+                        true => count - 1 - m,
+                        false => m,
+                    };
+                let mut slab = part;
+                slab.origin[axis] += start;
+                slab.size[axis] = thickness.min(extent - start);
+                let mut at = base;
+                at[axis] += start;
+                (at, slab)
+            })
         })
     }
 }
@@ -1644,7 +1579,10 @@ impl BufferCopy {
         ];
         self.slabs.into_iter().flat_map(move |slabs| {
             slabs.of(self.placed).map(move |(start, placed)| {
-                let offset = self.offset + u64::from(start) * step[slabs.axis];
+                let offset = (start.iter().zip(step))
+                    .fold(self.offset, |offset, (&start, step)| {
+                        offset + u64::from(start) * step
+                    });
                 let [x, y, z] = placed.origin;
                 let [width, height, depth] = placed.size;
                 (0..depth).map(move |image| vk::BufferImageCopy {
@@ -1809,6 +1747,7 @@ pub(crate) fn buffer_copy(
                 [u128::from(bytes), 1, 1],
                 placed.size,
             )
+            .or_else(|| row_by_row(from, to, placed.size, bytes))
         }
         (_, Some(bound)) if bound.meets(region) => None,
         _ => cut(None, [1; 3], placed.size),
@@ -1937,13 +1876,10 @@ pub(crate) fn texture_copy(
         // A texture in place is of one color texel an element (`Buffer::new_texture`), a unit.
         (Some(a), Some(b), Some(unit)) if a.buffer == b.buffer => {
             let texel = u64::from(unit.bytes);
-            let rows = meeting(
-                first(a, &from, texel),
-                first(b, &to, texel),
-                from.size,
-                texel,
-            );
+            let (a, b) = (first(a, &from, texel), first(b, &to, texel));
+            let rows = meeting(a, b, from.size, texel);
             cut(rows, [u128::from(texel), 1, 1], from.size)
+                .or_else(|| row_by_row(a, b, from.size, texel))
         }
         // Memory one of them shares with the other where the device lays its texels out as it
         // chooses (a texture placed in a heap): no order.
@@ -1994,7 +1930,7 @@ fn cut(
         }
     }
     if !any {
-        return Some(Some(Slabs {
+        return Some(Some(Slabs::Across {
             axis: 0,
             thickness: size[0],
             reversed: false,
@@ -2007,14 +1943,39 @@ fn cut(
         .filter_map(|axis| {
             let (least, lower, higher) = along[axis];
             let thickness = u32::try_from(least / units[axis]).ok()?;
-            (thickness > 0 && !(lower && higher)).then_some(Slabs {
+            (thickness > 0 && !(lower && higher)).then_some((axis, thickness, higher))
+        })
+        .min_by_key(|&(axis, thickness, _)| size[axis].div_ceil(thickness))
+        .map(|(axis, thickness, reversed)| {
+            Some(Slabs::Across {
                 axis,
                 thickness,
-                reversed: higher,
+                reversed,
             })
         })
-        .min_by_key(|slabs| size[slabs.axis].div_ceil(slabs.thickness))
-        .map(Some)
+}
+
+/// The slabs of a copy of `size` texels of `texel` bytes between two regions of rows on one
+/// buffer, from the region whose first texel is at `from` to the one at `to`, where no cut along
+/// one axis orders them ([`cut`]): the rows one at a time ([`RowSlabs`]), each before every row
+/// whose source its destination lies on. `None` where one destination row lies on a source row
+/// before its own and another on one after its own ([`meeting`]'s shifts along y both ways), which
+/// no order of whole rows taken from one end keeps, or where a row's destination lies less than a
+/// texel from its own source.
+fn row_by_row(from: Rows, to: Rows, size: [u32; 3], texel: u64) -> Option<Option<Slabs>> {
+    let (mut lower, mut higher) = (false, false);
+    for [_, y, _] in meeting(from, to, size, texel) {
+        lower |= y < 0;
+        higher |= y > 0;
+    }
+    let rows = RowSlabs {
+        reversed: higher,
+        shift: i128::from(to.offset) - i128::from(from.offset),
+        step: i128::from(to.pitch) - i128::from(from.pitch),
+        texel,
+    };
+    let thin = (0..size[1]).any(|k| rows.across(k, size[0]).is_some_and(|(t, _)| t == 0));
+    (!(lower && higher) && !thin).then_some(Some(Slabs::Rows(rows)))
 }
 
 /// Of a texture whose texels of `texel` bytes lie in `rows`, where the first texel of `placed`

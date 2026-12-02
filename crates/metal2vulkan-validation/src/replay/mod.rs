@@ -7,12 +7,14 @@ mod binds;
 mod compare;
 mod covers;
 mod dumps;
+mod handover;
 mod heaps;
 mod new_runtime;
 mod pixels;
 mod player;
 mod prepass;
 mod range;
+mod snippets;
 mod stale;
 mod stream;
 mod texwrites;
@@ -34,13 +36,19 @@ pub use range::{
     display_library, recording_range, sidecar, RangeRow, RangeSource, RecordingRange,
     RECORDED_RANGES,
 };
+pub use snippets::{video_picture, video_surfaces, VIDEO_PICTURES};
 pub use stream::{
     segments, Call, StreamError, StreamReader, StreamWriter, FLAG_ANNOUNCED_BYTES_RECORDED,
     FLAG_COMPLETION_BYTES_RECORDED,
 };
 pub use value::{hex, Hash, Name, Value};
 
-#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+// Under the validation layer, which the candidate's platform gives on Linux and macOS alone.
+#[cfg(all(
+    test,
+    any(m2v_gpu, m2v_cpu_icd),
+    any(target_os = "linux", target_os = "macos")
+))]
 mod rt_replay;
 #[cfg(test)]
 mod tests;

@@ -145,7 +145,7 @@ and so do the command line, the compile worker and every validation tool. It hol
   such a slot in `LoweringInputs::word_bound_buffers` states the argument's alignment up to what
   the slot's accesses need, 4, or 8 where a 64-bit atomic may reach it (any slot, where one goes
   through a pointer loaded from memory), and its accesses through the address claim no more
-  `Aligned` than that; the runtime's dispatch of such a bind runs that variant. A slot whose argument states an alignment below 4, or none, is reached the same way where each of
+  `Aligned` than that; the runtime's dispatch or draw of such a bind runs that variant. A slot whose argument states an alignment below 4, or none, is reached the same way where each of
   its accesses is one 1- or 2-byte unit no wider than that alignment (an `i8` access of a `uchar`
   buffer, an `i16` one of a `ushort` buffer) on a device with that width's storage access. Any
   other slot is reached from the word below each access, its offset sign-extended, so an access
@@ -200,7 +200,10 @@ and so do the command line, the compile worker and every validation tool. It hol
   descriptor of its own and declares no specialization constant. A storage cube or cube array slot
   is declared as the 2D array of its faces and written and read by face at layer
   `6 · cube + face`, so the storage element a consumer holds for a cube texture is that 2D-array
-  view of its layers. An argument buffer's texture is
+  view of its layers. A sampled cube or cube array slot read by face is its cube view, which the
+  read samples through element 0 of its numeric type's sampler array (the default sampler,
+  nearest with every level reached) at the texel's centre and the read's level, its operands
+  tested in the shader ([RESOURCE-ID.md](RESOURCE-ID.md)). An argument buffer's texture is
   the element at the index of the `gpuResourceID` its member holds, with no handle table, so a
   slot and a member of one class index one array. No variant is chosen there: a
   texture reads through the plain form whatever texture its ID names, its `float` or `half` reads
@@ -234,7 +237,10 @@ and so do the command line, the compile worker and every validation tool. It hol
   its position (its own sample where the pass is multisampled), level 0, the sampled-texture
   array's element at the index the consumer pushes for that attachment
   (`PushField::FetchedColor { color, texels }`, `texels` the read's numeric class), and a
-  read-only signed-integer attachment joins `signed_color_attachments`. A vertex function that
+  read-only signed-integer attachment joins `signed_color_attachments`. An attachment the
+  consumer reads through an element holding a 2D array view, whose first layer is the slice the
+  pass renders, joins `arrayed_fetches`: the function reads that element as an arrayed image at
+  layer 0, as it reads any other as a 2D image. A vertex function that
   writes `[[render_target_array_index]]` compiles in the variant that writes `Layer`, which stores
   0 for an index at or past the render pass's length the consumer pushes
   (`PushField::RenderTargetArrayLength`, `renderTargetArrayLength` at least 1), and one that writes
@@ -825,7 +831,10 @@ through buffer arguments it reads at any index.
     (`RuntimeFact::OpenClLineTexture`, `VariantKey::open_cl_lines`): each read, sample and size
     query answers the 1D texture's values, of the layer an array access names, as a Radeon Pro
     5300M (macOS 26.7.1) answers (an Intel UHD Graphics 630 reads layer 0 of the array, an M3 Max
-    texel 0 at every coordinate). Apple's OpenCL binds an image of most
+    texel 0 at every coordinate). Under the identity domains no variant is made: the kernel states
+    no `OpenClLineTexture`, reads each 1D image as the 2D texture, and a consumer refuses a 1D
+    texture bound for it (the runtime's `Gap::OpenClLineTexture`), since no reading of one is
+    documented Metal. Apple's OpenCL binds an image of most
     channel orders as a swizzled view (on an M3 Max, macOS 27.0.1, with `CL_UNORM_INT8`: `CL_R`,
     `CL_RG`, `CL_A`, `CL_RA` and `CL_INTENSITY` as `R8Unorm` or `RG8Unorm` views, `CL_BGRA`,
     `CL_ARGB` and `CL_RGB` as `RGBA8Unorm` views). A read (with a sampler or without) answers the
@@ -2823,8 +2832,9 @@ named states the rule in full.
   A function kernel's argument of 8- or 16-byte alignment bound at a multiple of 4 below it is not
   refused: that rule reaches each of its elements at its own address, and the dispatch runs a
   variant of the kernel that reaches them there (section 1, `LoweringInputs::word_bound_buffers`),
-  though Metal's API validation refuses that bind offset too. Such a buffer that a 64-bit atomic
-  may reach off a multiple of 8, a draw's, and a consumer-compiled kernel's are still refused.
+  though Metal's API validation refuses that bind offset too; a draw's vertex or fragment
+  function bound so runs the state's content lowered the same way. Such a buffer that a 64-bit
+  atomic may reach off a multiple of 8, and a consumer-compiled function's, are still refused.
 - **A bound kernel buffer's out-of-bounds reach is its descriptor's, a few bytes wider than the
   buffer** on a device that binds a kernel's buffers (section 1,
   `DeviceProfile::binds_kernel_buffers`). Out-of-bounds accesses of a buffer are undefined in

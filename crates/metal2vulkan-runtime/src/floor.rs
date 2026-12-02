@@ -45,7 +45,7 @@ pub const TIME_DOMAINS: [vk::TimeDomainKHR; 2] =
 /// reports them, the shader stencil export, through which a fragment function's `[[stencil]]`
 /// output is the fragment's stencil reference (`FragStencilRefEXT`), the portability subset, which
 /// Vulkan requires enabled where a device lists it, with the portability features the floor asks
-/// of such a device, the vertex attribute divisor's two extensions, for the step-rate feature
+/// of such a device and those of the others the translator names that it states, the vertex attribute divisor's two extensions, for the step-rate feature
 /// of their own: the KHR, and the EXT it was promoted from, whose feature and pipeline structures
 /// are the same and which a device may list alone, the imports' three: host memory by its
 /// address ([`Device::import_host_memory`](crate::Device::import_host_memory)), and a dma-buf
@@ -62,11 +62,13 @@ pub const TIME_DOMAINS: [vk::TimeDomainKHR; 2] =
 /// `VK_EXT_pipeline_robustness`, with its `pipelineRobustness` feature where the device reports it,
 /// through which a kernel's pipeline contains its buffer arguments' storage buffers by robust
 /// buffer access 2, `VK_KHR_maintenance8` ([`MAINTENANCE8`]), for the
-/// optional feature of its own, and `VK_EXT_extended_dynamic_state`, with its
-/// `extendedDynamicState` feature where the device reports it, for no state of its own: every
-/// render pipeline's dynamic state is Vulkan 1.3's, and RADV of Mesa 26.3.1 makes the cache of
-/// the fragment epilogs such state needs only on a device that enables this feature or a few
-/// others ([`DYNAMIC_STATE_EPILOGS`]).
+/// optional feature of its own, `VK_EXT_sample_locations`, which has no feature, through which
+/// a render pass rasterizes at the sample positions its descriptor sets, where its properties
+/// hold them ([`Device::programmable_sample_positions_supported`](crate::Device::programmable_sample_positions_supported)),
+/// and `VK_EXT_extended_dynamic_state`, with its `extendedDynamicState` feature where the device
+/// reports it, for no state of its own: every render pipeline's dynamic state is Vulkan 1.3's,
+/// and RADV of Mesa 26.3.1 makes the cache of the fragment epilogs such state needs only on a
+/// device that enables this feature or a few others ([`DYNAMIC_STATE_EPILOGS`]).
 pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
     ash::khr::shader_maximal_reconvergence::NAME,
     ash::khr::shader_subgroup_uniform_control_flow::NAME,
@@ -86,6 +88,7 @@ pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
     ash::ext::device_fault::NAME,
     ash::ext::pipeline_robustness::NAME,
     MAINTENANCE8,
+    ash::ext::sample_locations::NAME,
     ash::ext::extended_dynamic_state::NAME,
 ];
 
@@ -237,6 +240,8 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
         Some(VkExtension::ExtExternalMemoryHost)
     } else if name == ash::ext::pipeline_robustness::NAME {
         Some(VkExtension::ExtPipelineRobustness)
+    } else if name == ash::ext::sample_locations::NAME {
+        Some(VkExtension::ExtSampleLocations)
     } else if name == ash::ext::extended_dynamic_state::NAME {
         Some(VkExtension::ExtExtendedDynamicState)
     } else {
@@ -710,6 +715,24 @@ pub(crate) const PORTABILITY: &[Feature] = &[
     feature!(portability.image_view2_d_on3_d_image => ImageView2DOn3DImage),
 ];
 
+/// The other portability features the translator names, enabled where a device that lists
+/// `VK_KHR_portability_subset` states them. The floor asks for none of them: on a device that
+/// lists the extension and does not state one, the translator takes its form without it. A device
+/// that does not list the extension offers each by Vulkan's definition.
+pub(crate) const PORTABILITY_STATED: &[Feature] = &[
+    feature!(portability.constant_alpha_color_blend_factors => ConstantAlphaColorBlendFactors),
+    feature!(
+        portability.vertex_attribute_access_beyond_stride => VertexAttributeAccessBeyondStride
+    ),
+    feature!(portability.sampler_mip_lod_bias => SamplerMipLodBias),
+    feature!(
+        portability.shader_sample_rate_interpolation_functions
+            => ShaderSampleRateInterpolationFunctions
+    ),
+    feature!(portability.separate_stencil_mask_ref => SeparateStencilMaskRef),
+    feature!(portability.point_polygons => PointPolygons),
+];
+
 /// The features the runtime uses only where the device reports them. Each answer chooses one of
 /// two forms; no other feature does.
 pub(crate) const OPTIONAL: &[Feature] = &[
@@ -800,11 +823,14 @@ pub(crate) const BORDER_SWIZZLE: &[Feature] = &[
 
 /// The feature of `VK_NV_linear_color_attachment` (one of [`OPTIONAL_EXTENSIONS`]), which Vulkan
 /// requires of a device that lists it: enabled where the device lists the extension and reports
-/// it. It adds no form: an exported surface's plane takes one of the surface's two forms by the
-/// device's queries, and with it a `LINEAR` image whose format renders through
-/// `VK_FORMAT_FEATURE_2_LINEAR_COLOR_ATTACHMENT_BIT_NV` alone holds the plane in place, rendered
-/// only as Vulkan's rule for such images allows (`Gap::LinearPlanePass`). The translator does not
-/// name it.
+/// it. An exported surface's plane takes one of the surface's two forms by the device's queries,
+/// and with it a `LINEAR` image whose format renders through
+/// `VK_FORMAT_FEATURE_2_LINEAR_COLOR_ATTACHMENT_BIT_NV` alone holds the plane in place, marked.
+/// The format query then chooses the second form of a pass over such a plane: Vulkan renders one
+/// only where every colour attachment of the pass is `LINEAR`, so a pass of such planes alone
+/// renders it in place, and a pass that mixes it with another attachment renders it through its
+/// stand-in, an optimal image of the runtime's, with counted copies (`crate::pass::StandIn`). The
+/// translator does not name it.
 pub(crate) const LINEAR_ATTACHMENTS: &[Feature] =
     &[feature!(linear_attachment.linear_color_attachment)];
 
@@ -855,6 +881,7 @@ pub(crate) const INDIRECT_COMMAND_FEATURES: &[Feature] = &[
 pub(crate) const ENABLED: &[&[Feature]] = &[
     REQUIRED,
     PORTABILITY,
+    PORTABILITY_STATED,
     OPTIONAL,
     ATTACHMENT_READS,
     STEP_RATES,
@@ -1458,7 +1485,8 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
     let Some((queue_family, _)) = family.filter(|_| missing.is_empty()) else {
         return Err(BelowFloor { missing });
     };
-    for feature in (OPTIONAL.iter().chain(STEP_RATES))
+    for feature in (OPTIONAL.iter().chain(PORTABILITY_STATED))
+        .chain(STEP_RATES)
         .chain(MIN_LOD_CLAMPS)
         .chain(FILL_MODES)
         .chain(ALPHA_TO_ONE)

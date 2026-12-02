@@ -6,8 +6,8 @@ use crate::floor::BelowFloor;
 use crate::import::ImportHandle;
 use crate::memory::{BlockId, MemoryClass};
 use ash::vk;
-use metal2vulkan::metal::{PixelFormat, PrimitiveTopologyClass, TextureType};
-use metal2vulkan::pipeline::StageSource;
+use metal2vulkan::metal::{PixelFormat, PrimitiveTopologyClass, TextureType, TextureUsage};
+use metal2vulkan::pipeline::{Stage, StageSource};
 use std::{fmt, io};
 
 mod basis;
@@ -83,7 +83,10 @@ pub enum Error {
     /// counterpart: Metal compiles every pipeline in its own compiler service.
     StageUnfilled(crate::StageRequest),
     /// A call that needs one of the runtime's threads, after
-    /// [`Device::quiesce`](crate::Device::quiesce) stopped them. Metal has no counterpart.
+    /// [`Device::quiesce`](crate::Device::quiesce) stopped them. A take of the pool's memory gets it
+    /// too once the block-maker thread has ended by a panic of what it ran, such as one of the
+    /// consumer's [`BlockMappings`](crate::BlockMappings) hooks: that end stops the pool as a
+    /// quiesce does. Metal has no counterpart.
     Quiesced,
 }
 
@@ -211,11 +214,10 @@ pub enum Refusal {
         /// The block named.
         block: BlockId,
     },
-    /// An acquire of another API's writes into a block that is not exported
-    /// ([`Block::external_writes_done`](crate::Block::external_writes_done)), or a release to
-    /// another API of a buffer whose block is not exported
-    /// ([`BlitCommandEncoder::release_to_external`](crate::BlitCommandEncoder::release_to_external)).
-    /// Metal has no counterpart.
+    /// A call about another API's access of a block that is not exported: the mark of its writes
+    /// ([`Block::external_writes_done`](crate::Block::external_writes_done)) or the wait for the
+    /// block's making ([`Block::wait_until_ready`](crate::Block::wait_until_ready)). Metal has no
+    /// counterpart.
     ///
     /// Basis: ours (only an exported block's memory is another API's to write or read).
     NotExported {
@@ -481,14 +483,15 @@ pub enum Refusal {
     /// A dispatch whose kernel, or a draw whose vertex or fragment function, reaches a buffer
     /// bound where its address, the buffer's `gpuAddress` plus the bind offset, is not a multiple
     /// of the alignment the function holds it to: the argument's (`air.arg_type_align_size`, at
-    /// most 16), but 4 for an argument of 8 or 16 that a dispatch of a function's kernel binds at
-    /// a multiple of 4, or 8 where a 64-bit atomic may reach that buffer. Plain Metal runs such a
-    /// dispatch at addresses of its own: an Apple M3 Max reaches each element at its address
-    /// rounded down to the smaller of the element's alignment and 4
-    /// (`probes/misaligned_buffer_binds.m` in the conformance crate), which is not emulated. At a
-    /// multiple of 4 that is each element's own address, which the dispatch reaches through a
-    /// variant of its kernel that holds the buffer to 4 (`LoweringInputs::word_bound_buffers`); a
-    /// draw, and a kernel the consumer compiled, have no such variant.
+    /// most 16), but 4 for an argument of 8 or 16 that a dispatch of a function's kernel, or a
+    /// draw of a function's vertex or fragment function, binds at a multiple of 4, or 8 where a
+    /// 64-bit atomic may reach that buffer. Plain Metal runs such a dispatch or draw at addresses
+    /// of its own: an Apple M3 Max reaches each element at its address rounded down to the
+    /// smaller of the element's alignment and 4 (`probes/misaligned_buffer_binds.m` in the
+    /// conformance crate), which is not emulated. At a multiple of 4 that is each element's own
+    /// address, which the dispatch or draw reaches through a variant of its functions that holds
+    /// the buffer to 4 (`LoweringInputs::word_bound_buffers`); a function the consumer compiled
+    /// has no such variant.
     ///
     /// Basis: metal-documented (Metal's API validation refuses the bind offset: "must be a
     /// multiple of 4 but was set to 2" for a `uint *` argument bound at offset 2, an Apple M3 Max,
@@ -549,12 +552,44 @@ pub enum Refusal {
     /// null descriptor's zeros. Bind a view of it, which has an index of its own. A texture no
     /// shader reaches (a depth or stencil target whose usage asks neither shader reads nor
     /// writes) has no index either, and binds, as Metal's does: its usage asks no shader read of
-    /// it. Metal has no counterpart: Metal gives every texture a resource ID.
+    /// it, and a dispatch or draw whose function uses the slot is
+    /// [`Refusal::TextureUsageAtSlot`]. Metal has no counterpart: Metal gives every texture a
+    /// resource ID.
     ///
     /// Basis: ours (a slot pushes its texture's index, an element of set 1's texture arrays).
     TextureWithoutIndex {
         /// The texture argument index it was bound at.
         index: u32,
+    },
+    /// A dispatch or draw whose function uses a texture slot where the bound texture's usage lacks
+    /// what the function's access there asks: `ShaderRead` for a `sample` or `read` slot, whatever
+    /// the function does there (a size query alone included), `ShaderWrite` for a `write` or
+    /// `read_write` slot, and both for a `read_write` slot it reads. The usage is the texture's:
+    /// Metal's unknown usage takes every use, and a view's is its texture's, a view made with a
+    /// swizzle included (the runtime's known gap: its write runs, where Metal's validation stops
+    /// it). The bind takes the texture, as Metal's does; the command binds and records nothing.
+    /// Without the usage a slot reaches no element of the texture's (a texture no shader reaches
+    /// has no index, a colour render target made for neither shader reads nor writes has null
+    /// elements, a texture not made for shader writes has no storage element), so its reads would
+    /// answer zeros and its writes would be dropped.
+    ///
+    /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1, jobs m3-max-78392 and m3-max-78422:
+    /// `setTexture:atIndex:` binds the texture and plain Metal reads and writes its texels; Metal's
+    /// validation asserts at the dispatch "Compute Function(k_read): reads texture (`t[0]`) whose
+    /// usage (0x04) doesn't specify MTLTextureUsageShaderRead (0x01)", "writes texture (`t[0]`)
+    /// whose usage (0x01) doesn't specify MTLTextureUsageShaderWrite (0x02)" for an
+    /// `access::write` argument the function only asks the width of, and at the draw "Fragment
+    /// Function(f_first): Shader reads texture (`t[0]`) whose usage (0x04) doesn't specify
+    /// MTLTextureUsageShaderRead (0x01)").
+    TextureUsageAtSlot {
+        /// The function's stage: [`Stage::Kernel`],
+        /// [`Stage::Vertex`] or [`Stage::Fragment`].
+        stage: Stage,
+        /// The texture argument index.
+        index: u32,
+        /// The bound texture's usage: its descriptor's, Metal's unknown usage as the four uses
+        /// Metal answers for it.
+        usage: TextureUsage,
     },
     /// A texture with a width, height or depth of 0.
     ///
@@ -997,6 +1032,28 @@ pub enum Refusal {
         /// `defaultRasterSampleCount`.
         samples: u32,
     },
+    /// A render pass's sample positions (`setSamplePositions:count:`) other than the device's
+    /// own: more positions than the pass's samples; a coordinate outside `[0, 1)`; positions in a
+    /// pass of one sample; or positions on a device whose
+    /// [`programmable_sample_positions_supported`](crate::Device::programmable_sample_positions_supported)
+    /// answers no. A set that comes to the device's own positions is no such set
+    /// ([`RenderPassDescriptor::sample_positions`](crate::RenderPassDescriptor::sample_positions)).
+    ///
+    /// Basis: metal-documented (`MTLRenderPass.h`: the positions are "to be used in MSAA rendering
+    /// (i.e. when sample count > 1)" and the count "must be a valid sample count"; `MTLTypes.h`:
+    /// a position's range is "[0,1) for both x and y"; `MTLDevice.h`'s
+    /// `programmableSamplePositionsSupported`; Metal's validation stops a pass of more positions
+    /// than samples, a coordinate outside the pixel and positions in a pass of one sample, and one
+    /// position past the samples ends plain Metal's process on an Apple M4, the conformance
+    /// suite's `sample_positions` module).
+    SamplePositions {
+        /// Which of them.
+        kind: SamplePositionsKind,
+        /// The positions set.
+        count: u32,
+        /// The pass's samples.
+        samples: u32,
+    },
     /// A draw whose vertex descriptor reads a vertex buffer at an offset at or past the buffer's
     /// length.
     ///
@@ -1291,17 +1348,18 @@ pub enum Gap {
     /// [`BlitCommandEncoder::copy_from_buffer`](crate::BlitCommandEncoder::copy_from_buffer) and
     /// [`BlitCommandEncoder::copy_from_texture_to_buffer`](crate::BlitCommandEncoder::copy_from_texture_to_buffer)
     /// and their options forms): rows of a texture in place over a buffer
-    /// ([`Buffer::new_texture`](crate::Buffer::new_texture)) that meet the other side's rows
-    /// shifted both ways, or not shifted, along each axis, so that no cut into slabs along one
-    /// axis keeps the order (a destination row across the end of its own source row and the
-    /// start of the next; rows of two pitches that meet at their starts); or a texture placed in
-    /// a heap ([`Device::new_heap_texture`](crate::Device::new_heap_texture)), whose texels the
-    /// device lays out as it chooses, whose memory meets the other side's. Counted in
+    /// ([`Buffer::new_texture`](crate::Buffer::new_texture)), or of an exported surface's plane
+    /// in place and its buffer, that meet the other side's rows so that neither a cut into slabs along one axis
+    /// nor the rows one at a time keep the order: rows of two pitches where one destination row
+    /// lies on a source row before its own and another on a source row after its own; or a
+    /// texture placed in a heap ([`Device::new_heap_texture`](crate::Device::new_heap_texture)),
+    /// whose texels the device lays out as it chooses, whose memory meets the other side's.
+    /// Counted in
     /// [`Metrics::overlapping_copies_refused`](crate::Metrics::overlapping_copies_refused).
     ///
     /// Basis: ours (no copy command reads bytes it writes, `VUID-vkCmdCopyImage-pRegions-00124`
-    /// and its twins; the first shapes are built, cut on two levels, when a replay stream or a
-    /// walk counts one).
+    /// and its twins; rows of two pitches that cross are built, in an order of rows from where
+    /// they cross, when a replay stream or a walk counts one).
     OverlappingCopy {
         /// The textures' pixel format.
         pixel_format: PixelFormat,
@@ -1415,6 +1473,21 @@ pub enum Gap {
         /// The function's texture slot.
         slot: u32,
     },
+    /// A dispatch of a kernel of OpenCL mode
+    /// ([`ComputePipelineDescriptor::open_cl_mode_enabled`](crate::ComputePipelineDescriptor::open_cl_mode_enabled))
+    /// whose texture slot `slot` is bound to a 1D or 1D array texture. Apple's OpenCL binds an
+    /// `image1d_t` as a 2D texture of height 1 and an `image1d_array_t` as a 2D array texture of
+    /// that height, and binds a 1D texture for no image, so the kernel reads each 1D image as that
+    /// 2D texture at row 0. What it reads from a 1D texture bound there is outside documented
+    /// Metal, and Macs answer it differently: a Radeon Pro 5300M (macOS 26.7.1) reads the 1D
+    /// texture's texels, an Intel UHD Graphics 630 layer 0 of an array, an M3 Max texel 0 at every
+    /// coordinate. Found when the pipeline state or a binding changes.
+    ///
+    /// Basis: ours (no reading of it is documented Metal).
+    OpenClLineTexture {
+        /// The kernel's texture slot.
+        slot: u32,
+    },
     /// A draw or dispatch whose function writes a texture slot, or reads one through its storage
     /// image (`access::read_write`), bound to a texture made for shader writes with no storage
     /// element, or, at a slot declared without a format (`TextureSlot::declared_format`; a texture
@@ -1515,25 +1588,6 @@ pub enum Gap {
         /// What the draw asks for.
         kind: DrawKind,
     },
-    /// A render pass over a surface plane that renders as a linear colour attachment alone, in a
-    /// shape the device does not render
-    /// ([`CommandBuffer::render_command_encoder`](crate::CommandBuffer::render_command_encoder)):
-    /// what `kind` names. Such a plane is an opaque handle's plane in place
-    /// ([`Device::new_exported_surface`](crate::Device::new_exported_surface)) whose format's
-    /// `LINEAR` tiling renders only through `VK_FORMAT_FEATURE_2_LINEAR_COLOR_ATTACHMENT_BIT_NV`,
-    /// on a device that enabled `linearColorAttachment` (`VK_NV_linear_color_attachment`). A pass
-    /// whose colour attachments are all such planes, with no depth or stencil attachment and no
-    /// resolve into one, renders. Metal's counterpart is a render pass over a texture of an
-    /// IOSurface's plane.
-    ///
-    /// Basis: device (VK_NV_linear_color_attachment renders such a format as a colour attachment
-    /// only "as long as all the color attachments in the render pass instance have
-    /// VK_IMAGE_TILING_LINEAR tiling"; the RTX 3090's driver lost the device rendering a linear
-    /// colour attachment beside a depth or stencil attachment).
-    LinearPlanePass {
-        /// What the pass sets beside the plane, or into it.
-        kind: LinearPlanePassKind,
-    },
     /// A pipeline the device does not make for its heaviest stage's weight, for what `cause`
     /// names: a kernel whose module weighs more than the compiled stage bound
     /// (`metal2vulkan::pipeline::COMPILED_STAGE_WEIGHT`, 39,014), which this process never
@@ -1564,7 +1618,9 @@ pub enum StageGap {
     /// driver's version changes; a memory breach, until a device is given a higher
     /// [`DeviceOptions::stage_memory_ceiling`](crate::DeviceOptions::stage_memory_ceiling); a
     /// helper's own end before its reply ([`StageBreach::Ended`](crate::StageBreach::Ended)),
-    /// until the runtime's helper code changes.
+    /// until the runtime's helper code changes; a time breach
+    /// ([`StageBreach::Time`](crate::StageBreach::Time)) kept in one device life alone, in that
+    /// life alone, as a later device asks the helper once more.
     Breach(crate::StageBreach),
     /// The device has no cache directory
     /// ([`DeviceOptions::pipeline_cache_dir`](crate::DeviceOptions::pipeline_cache_dir)) to keep a
@@ -1576,28 +1632,6 @@ pub enum StageGap {
     /// A render pipeline's vertex or fragment stage past the render stages' bound, 99,109: no
     /// helper compiles render stages.
     RenderStage,
-}
-
-/// What a render pass sets beside a surface plane that renders as a linear colour attachment
-/// alone, or into it, that the device does not render ([`Gap::LinearPlanePass`]). Metal's
-/// counterpart is the render pass descriptor's other attachments beside a texture of an
-/// IOSurface's plane.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum LinearPlanePassKind {
-    /// A colour attachment that is not such a plane: an image of the runtime's own, or a plane
-    /// whose tiling renders through the colour attachment feature itself. Vulkan's rule: such a
-    /// format renders as a colour attachment only where every colour attachment of the pass is a
-    /// `LINEAR` image of a format with that feature.
-    OtherColor,
-    /// A depth or stencil attachment. Not Vulkan's rule but the driver's fault: on an RTX 3090
-    /// the driver lost the device rendering a linear colour attachment beside one, and the
-    /// runtime recovers from no device loss, so the shape is not used.
-    DepthStencil,
-    /// A multisample colour attachment's resolve into such a plane: a resolve attachment of the
-    /// pass is held to the rule as its colour attachments are, and the multisample attachment is
-    /// never `LINEAR`.
-    Resolve,
 }
 
 /// What of an indirect command buffer the runtime does not build ([`Gap::IndirectCommandBuffers`]).
@@ -1774,6 +1808,21 @@ pub enum StageInKind {
     IndexedStepRate,
 }
 
+/// Which sample positions a render pass refuses ([`Refusal::SamplePositions`]).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SamplePositionsKind {
+    /// The device answers no
+    /// [`programmable_sample_positions_supported`](crate::Device::programmable_sample_positions_supported).
+    Unsupported,
+    /// More positions than the pass's samples.
+    Count,
+    /// A coordinate outside `[0, 1)`, or NaN.
+    Coordinate,
+    /// Positions other than the device's own in a pass of one sample.
+    OneSample,
+}
+
 /// What a draw asks that the runtime does not build ([`Gap::Draw`]).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1791,9 +1840,11 @@ pub enum DrawKind {
     /// No viewport or scissor rectangle, or more than Metal's 16 (`setViewports:count:`,
     /// `setScissorRects:count:`), which Metal's validation stops.
     Viewports,
-    /// A viewport Vulkan's is not: a negative width (Metal mirrors the draw), bounds past the
-    /// device's viewport limits, or, at a draw, a depth range past `[0, 1]` where the draw's pass
-    /// has a depth attachment or its fragment function reads `[[position]]`'s z or w.
+    /// A viewport Vulkan's is not that covers a pixel of the render area: a negative width (Metal
+    /// mirrors the draw) or bounds past the device's viewport limits (`maxViewportDimensions`,
+    /// `viewportBoundsRange`); no Vulkan viewport maps clip space as it does. One that covers no
+    /// pixel draws nothing, as Metal's. Also, at a draw, a depth range past `[0, 1]` where the
+    /// draw's pass has a depth attachment or its fragment function reads `[[position]]`'s z or w.
     Viewport,
     /// A pipeline state whose colour, depth or stencil formats are not its pass's attachments',
     /// or whose `rasterSampleCount` is not their sample count: Metal's validation stops such
@@ -1808,20 +1859,25 @@ pub enum DrawKind {
     /// A draw that binds a texture whose image the pass renders, where neither the attachment
     /// feedback loop nor a copy into the image's shadow reads it: on a device without the
     /// attachment reads (`floor::Capabilities::attachment_reads`), from the vertex function at the
-    /// rendered level and layer, written, of a depth or stencil attachment, of an image whose
-    /// format the device takes neither the feedback usage nor a shadow for (an image over a buffer
-    /// in place, which takes no feedback usage, reads through its shadow on every device), or of
-    /// an image two attachments of the pass render; and through a shadow, which holds
-    /// one layer, an attachment of a layered pass or a 3D texture's depth plane.
+    /// rendered level and layer, written, of a depth or stencil attachment, of an image the device
+    /// takes neither the feedback usage nor a shadow for (its format's image, or in place over a
+    /// buffer its linear image), or of an image two attachments of the pass render; through a shadow, which holds
+    /// one layer, an attachment of a layered pass or a 3D texture's depth plane; and on any
+    /// device, a surface plane the pass renders in its stand-in, an optimal image of the
+    /// runtime's that holds what the pass renders until its end copies it into the plane (a plane
+    /// whose format the device's `LINEAR` tiling renders only beside other such planes, in a pass
+    /// that sets another attachment beside it or resolves into it).
     /// Metal reads a render target through a texture.
     AttachmentRead,
     /// A draw through a pipeline state whose fragment function reads a colour attachment
     /// (`[[color(n)]]`, framebuffer fetch) whose texture the draw cannot read it through: one that
-    /// is no 2D texture (a 2D multisample texture in a multisampled pass) whose first level and
-    /// slice the pass renders, that no shader reaches (made with no index), whose image another
-    /// attachment of the pass shares (two planes of one surface), or that the device reads no
-    /// attachment through, as `AttachmentRead` says, a drawable's texture among them. Metal
-    /// reads the attachment at the fragment's pixel.
+    /// is neither a 2D texture (a 2D multisample texture in a multisampled pass) whose first level
+    /// and slice the pass renders, nor a 2D array texture (a multisample one) whose first level
+    /// and slice the pass renders one layer of, that no shader reaches (made with no index), whose
+    /// image another attachment of the pass shares (two planes of one surface), that the pass
+    /// renders in a stand-in, as `AttachmentRead` says, or that the device reads no attachment
+    /// through, as `AttachmentRead` says, a drawable's texture among them. Metal reads the
+    /// attachment at the fragment's pixel.
     FetchedAttachment,
     /// A draw at a base instance other than 0 through a pipeline state that steps a vertex layout
     /// per instance at a rate above 1, on a device that does not report
@@ -1860,6 +1916,14 @@ pub enum DrawKind {
     /// segment, whose count each draw would add to. Metal tests and writes the stencil against the
     /// output in one draw.
     StencilOutput,
+    /// A draw in a pass of custom sample positions
+    /// ([`RenderPassDescriptor::sample_positions`](crate::RenderPassDescriptor::sample_positions))
+    /// whose fragment function interpolates a varying at a sample (`interpolate_at_sample`, or a
+    /// sample-qualified varying read in the loop over its covered samples): its module uses
+    /// `InterpolateAtSample`, which Vulkan forbids in a pipeline drawn at custom sample locations
+    /// (`VUID-VkGraphicsPipelineCreateInfo-sampleLocationsEnable-01524`). Metal interpolates such a
+    /// varying at the sample's own position.
+    SamplePositions,
 }
 
 /// What a render pass asks that the runtime does not build ([`Gap::RenderPass`]).
@@ -1946,6 +2010,16 @@ pub enum RenderPassKind {
     /// `Unknown` with a resolve texture: the rendering began resolving into the texture, as Vulkan
     /// fixes the resolve as the rendering begins.
     LateStore,
+    /// Custom sample positions
+    /// ([`RenderPassDescriptor::sample_positions`](crate::RenderPassDescriptor::sample_positions))
+    /// at a sample count the device's `sampleLocationSampleCounts` lacks (a count past those
+    /// [`Device::supports_texture_sample_count`](crate::Device::supports_texture_sample_count)
+    /// answers), or in a pass with a multisample depth attachment: Vulkan draws such a pass only
+    /// into a depth image made sample-locations-compatible
+    /// (`VUID-vkCmdDraw-sampleLocationsEnable-02689`), whose depth reads with other locations than
+    /// its last writes', and whose layout transitions without those locations, leave it undefined,
+    /// which Metal's depth after a pass at custom positions is not.
+    SamplePositions,
     /// An attachment that is neither a level of a 2D texture, a 2D array, a cube, a cube array or a
     /// 2D multisample texture or array, nor a depth plane of a 3D texture's level that a color
     /// attachment renders in a pass of one layer: a 1D texture's; a 3D texture's in a layered pass
@@ -2017,9 +2091,9 @@ pub enum PartialThreadgroupsSite {
         /// held against.
         max: u32,
     },
-    /// The translator refused the variant for another of the kernel's structures: SIMD groups it
-    /// emulates, compute derivatives, an imageblock slice write every invocation shares, or
-    /// another refusal of the variant's lowering or compile.
+    /// The translator refused the variant for another of the kernel's structures: compute
+    /// derivatives, an imageblock slice write every invocation shares, or another refusal of the
+    /// variant's lowering or compile.
     Translator,
     /// The threadgroup is not whole SIMD groups of the variant, whose tier runs only whole ones.
     SimdGroups {
@@ -2058,11 +2132,13 @@ pub enum StorageElementCase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextureBacking {
     /// Memory of its own or a heap's ([`Device::new_texture`](crate::Device::new_texture),
-    /// [`Device::new_heap_texture`](crate::Device::new_heap_texture)), or a view of such a
-    /// texture.
+    /// [`Device::new_heap_texture`](crate::Device::new_heap_texture)), a Managed texture's among
+    /// them ([`Device::new_managed_texture`](crate::Device::new_managed_texture): the bytes the
+    /// consumer names are a copy beside its image, and Metal answers its `buffer` with nil), or a
+    /// view of such a texture.
     Texture,
     /// A buffer's bytes ([`Buffer::new_texture`](crate::Buffer::new_texture)): a texture buffer,
-    /// or a texture over the buffer.
+    /// or a texture over the buffer, in place or through an image the runtime copies them into.
     Buffer,
     /// A plane of an exported surface
     /// ([`Device::new_exported_surface`](crate::Device::new_exported_surface)).
@@ -2225,6 +2301,26 @@ pub enum Limit {
         /// The length of the block the take asked for.
         len: u64,
     },
+    /// A take that no free range fits made an allocation whose device address the device placed
+    /// off a multiple of 16 ([`Device::take_block`](crate::Device::take_block), and the runtime's
+    /// own takes of the pool): the runtime freed it, and hands out none of its blocks. Vulkan
+    /// places a buffer's address only at a multiple of the largest of its memory requirements'
+    /// alignment and its usages' minimum offset alignments (`vkGetBufferDeviceAddress`), none of
+    /// which has a lower bound of 16. A block's buffers take its allocation's address as their
+    /// base, and its images are bound at memory offsets beside them, so no offset in the
+    /// allocation puts both on their alignment. Metal's counterpart is the memory behind
+    /// `newBufferWithLength:options:` and `newHeapWithDescriptor:`, which Metal places itself; its
+    /// offset rule for a device buffer (the offset aligned to the data type's size, at most 16)
+    /// asks a base at a multiple of 16, which the translator's accesses take. Where Metal answers
+    /// a buffer or a heap, a device that places the memory off 16 gets this refusal.
+    ///
+    /// Basis: device (the address `vkGetBufferDeviceAddress` gives the allocation's buffer).
+    AllocationAddress {
+        /// The class of the allocation.
+        class: MemoryClass,
+        /// The device address the device gave the allocation's first byte.
+        address: u64,
+    },
     /// An import of a handle the device does not take
     /// (`Device::import_dma_buf` and `Device::import_dma_bufs` on Unix,
     /// [`Device::import_host_memory`](crate::Device::import_host_memory), a dma-buf surface's
@@ -2250,9 +2346,11 @@ pub enum Limit {
         handle: ImportHandle,
     },
     /// An import whose handle's memory type query offers no type the import takes, so nothing is
-    /// imported: for a dma-buf, the first type the fd's query offers is not host-visible and
-    /// host-coherent, or the buffer's memory requirements do not list it; for several, that holds
-    /// of one fd, or one fd's type is not the first fd's, which `listed` then names alone; for
+    /// imported: for a dma-buf, the first type the fd's query offers is neither host-visible and
+    /// host-coherent with the buffer's memory requirements listing it, nor device-local with a
+    /// device-local, host-visible and host-coherent type of its heap offered and listed (the
+    /// dma-buf rule, `Device::import_dma_buf`); for several, that holds of one fd, or one fd's
+    /// type is not the first fd's, which `listed` then names alone; for
     /// host memory, the pointer's query offers no type that is both and that the requirements
     /// list; for a Direct3D 11 texture, the handle's properties
     /// (`vkGetMemoryWin32HandlePropertiesKHR`) and the plane image's requirements share no type.
@@ -2652,6 +2750,16 @@ impl fmt::Display for Refusal {
                 "the texture bound at texture index {index} is reached through its views alone, \
                  with no index of its own; bind a view of it"
             ),
+            Refusal::TextureUsageAtSlot {
+                stage,
+                index,
+                usage,
+            } => write!(
+                f,
+                "the {stage:?} function uses texture slot {index}, whose texture's usage \
+                 {usage:?} lacks what its access there asks (ShaderRead to sample, read or query, \
+                 ShaderWrite to write)"
+            ),
             Refusal::TextureZeroExtent => f.write_str("a texture has a width, height or depth of 0"),
             Refusal::TextureExtentForType => {
                 f.write_str("the texture's height or depth is not 1 where its type needs 1")
@@ -2822,6 +2930,24 @@ impl fmt::Display for Refusal {
                 f,
                 "a pass with no attachment of {width} by {height} pixels at {samples} samples"
             ),
+            Refusal::SamplePositions {
+                kind,
+                count,
+                samples,
+            } => {
+                let why = match kind {
+                    SamplePositionsKind::Unsupported => {
+                        "the device has no programmable sample positions"
+                    }
+                    SamplePositionsKind::Count => "more positions than samples",
+                    SamplePositionsKind::Coordinate => "a coordinate outside [0, 1)",
+                    SamplePositionsKind::OneSample => "positions in a pass of one sample",
+                };
+                write!(
+                    f,
+                    "{count} sample positions for a pass of {samples} samples: {why}"
+                )
+            }
             Refusal::ResolveTexture => {
                 write!(f, "a store action resolves an attachment with no resolve texture")
             }
@@ -2972,6 +3098,11 @@ impl fmt::Display for Gap {
                 f,
                 "a read_write texture slot {slot} bound to a swizzled texture is not built"
             ),
+            Gap::OpenClLineTexture { slot } => write!(
+                f,
+                "an OpenCL-mode kernel's texture slot {slot} bound to a 1D texture, which Apple's \
+                 OpenCL never binds, is not built"
+            ),
             Gap::StorageElement {
                 slot: Some(slot),
                 pixel_format,
@@ -3008,26 +3139,6 @@ impl fmt::Display for Gap {
             Gap::TextureView { kind } => write!(f, "a texture view that changes {kind:?} is not built"),
             Gap::RenderPass { kind } => write!(f, "a render pass with {kind:?} is not built"),
             Gap::Draw { kind } => write!(f, "a draw with {kind:?} is not built"),
-            Gap::LinearPlanePass { kind } => {
-                f.write_str(
-                    "a render pass over a surface plane that renders as a linear colour \
-                     attachment alone is not rendered on this device ",
-                )?;
-                f.write_str(match kind {
-                    LinearPlanePassKind::OtherColor => {
-                        "beside a colour attachment that is not such a plane: Vulkan renders one \
-                         only where every colour attachment of the pass is linear"
-                    }
-                    LinearPlanePassKind::DepthStencil => {
-                        "beside a depth or stencil attachment: the driver lost the device on \
-                         that shape"
-                    }
-                    LinearPlanePassKind::Resolve => {
-                        "as a multisample attachment's resolve target: Vulkan renders one only \
-                         where every attachment of the pass is linear"
-                    }
-                })
-            }
             Gap::StageSize { weight, cause } => {
                 write!(f, "a stage of entry weight {weight} past the stage bound is not made: ")?;
                 match cause {
@@ -3097,6 +3208,11 @@ impl fmt::Display for Limit {
             Limit::AllocationNotMapped { class, len } => write!(
                 f,
                 "the consumer did not map the {class:?} allocation made for a block of {len} bytes"
+            ),
+            Limit::AllocationAddress { class, address } => write!(
+                f,
+                "the device placed the {class:?} allocation made for a block at {address:#x}, \
+                 off a multiple of 16"
             ),
             Limit::NoImport { handle } => write!(f, "the device imports no {handle:?}"),
             Limit::ImportType {

@@ -27,8 +27,9 @@ use crate::sampler::SamplerState;
 use crate::texture::{Region, StorageGap, Texture, TextureObject};
 use ash::vk;
 use metal2vulkan::metal::format::{integer_channels_word, BICUBIC_TEXELS_UNBOUND};
+use metal2vulkan::metal::TextureUsage;
 use metal2vulkan::pipeline::{
-    grid_tile, nonuniform_region_bytes, region_bytes, DEEP_THREADGROUP, GRID_TILE_THREADS,
+    grid_tile, nonuniform_region_bytes, region_bytes, Stage, DEEP_THREADGROUP, GRID_TILE_THREADS,
 };
 use std::ops::BitOr;
 use std::sync::Arc;
@@ -109,6 +110,26 @@ enum Slot {
     },
     /// Where a `set_bytes` copy lies in the parameter ring, and its length.
     Bytes(Placed, u32),
+}
+
+/// [`Refusal::TextureUsageAtSlot`] where a texture of `usage` (its usage as Metal answers it) is
+/// bound at texture slot `index`, which a function of `stage` uses, and lacks the usage `asked`
+/// that the function's access there asks (`crate::pipeline::slot_usage`). A dispatch and a draw
+/// check each texture their functions' slots reach before they record anything.
+pub(crate) fn check_usage(
+    stage: Stage,
+    index: u32,
+    asked: TextureUsage,
+    usage: TextureUsage,
+) -> Result<(), Error> {
+    match usage.contains(asked) {
+        true => Ok(()),
+        false => Err(Error::Refused(Refusal::TextureUsageAtSlot {
+            stage,
+            index,
+            usage,
+        })),
+    }
 }
 
 /// [`Refusal::BufferOffsetAlignment`] where `buffer`, bound at `offset` to buffer argument
@@ -598,7 +619,9 @@ impl ComputeCommandEncoder {
     ///
     /// Err, binding nothing: [`Refusal::TextureArgumentIndex`] for an index of 128 or more;
     /// [`Refusal::OtherDevice`] for another device's texture; [`Refusal::TextureWithoutIndex`]
-    /// for a texture shaders reach through its views alone.
+    /// for a texture shaders reach through its views alone. A texture whose usage lacks what the
+    /// kernel's access at the slot asks binds, as Metal's does, and the dispatch is
+    /// [`Refusal::TextureUsageAtSlot`].
     pub fn set_texture(&mut self, texture: Option<&Texture>, index: u32) -> Result<(), Error> {
         if index >= TEXTURE_SLOTS {
             return Err(Error::Refused(Refusal::TextureArgumentIndex { index }));
@@ -922,7 +945,8 @@ impl ComputeCommandEncoder {
     /// runs stays valid under it. Metal states no retention for `useHeap:`; keeping is the safe
     /// reading. It declares no access: a dispatch touches its bound slots and the `use_resource`
     /// declarations, and a kernel that reaches a heap's resources through addresses outside its
-    /// slots already orders against every write since the last barrier.
+    /// slots already orders against every write since the last barrier, and every dispatch that
+    /// writes after it before the next barrier orders against it.
     ///
     /// Err: [`Error::NoSuchBlock`] for a number no handle names.
     pub fn use_heap(&mut self, heap: BlockId) -> Result<(), Error> {
@@ -979,7 +1003,9 @@ impl ComputeCommandEncoder {
     /// [`Refusal::BufferOffsetAlignment`] for a buffer the kernel reaches bound off the alignment
     /// its function holds it to, which nothing records (a function kernel's argument of 8 or 16
     /// bound at a multiple of 4 runs on its kernel's variant that holds it to 4);
-    /// [`Gap::SwizzledReadWrite`]; [`Gap::BicubicTexels`];
+    /// [`Gap::SwizzledReadWrite`]; [`Gap::OpenClLineTexture`]; [`Refusal::TextureUsageAtSlot`]
+    /// for a texture the kernel's slot reaches whose usage lacks what the kernel's access there
+    /// asks; [`Gap::BicubicTexels`];
     /// [`Limit::LevelElements`] where no run of level elements holds a texture of several levels
     /// the kernel writes or reads at a level other than the constant 0;
     /// [`Limit::ThreadgroupMemory`], the imageblock's cells at the size
@@ -1099,7 +1125,28 @@ impl ComputeCommandEncoder {
                     return Err(Error::Unsupported(Gap::SwizzledReadWrite { slot }));
                 }
             }
+            // Each texture the kernel's slots reach, of the usage its access there asks.
+            for &(slot, asked) in &inner.whole.interface.usages {
+                if let Some(Some(texture)) = self.textures.get(slot as usize) {
+                    check_usage(Stage::Kernel, slot, asked, texture.metal_usage())?;
+                }
+            }
             let interface = &inner.whole.interface;
+            // A 1D texture bound for a kernel of OpenCL mode, which reads each 1D image as the 2D
+            // texture Apple's OpenCL binds for it and never a 1D one.
+            if interface.open_cl_mode {
+                for &(slot, _) in &interface.textures {
+                    if let Some(Some(texture)) = self.textures.get(slot as usize) {
+                        let line = matches!(
+                            texture.descriptor().texture_type,
+                            crate::TextureType::Type1D | crate::TextureType::Type1DArray
+                        );
+                        if line {
+                            return Err(Error::Unsupported(Gap::OpenClLineTexture { slot }));
+                        }
+                    }
+                }
+            }
             // A bicubic sample's texture, of a format the filter's treatment is known for.
             for field in &interface.fields {
                 if let FieldValue::BicubicTexels(slot) = field.value {
@@ -1300,6 +1347,9 @@ impl ComputeCommandEncoder {
         };
         let wrote = {
             let building = recording(&mut self.building);
+            // The dispatch's segment marks what it does and takes the copies back owed to it, in
+            // a new one past a signal.
+            building.open_segment()?;
             // Heap textures it writes that an alias's write left stale move from undefined first
             // (`crate::alias`).
             if building.aliased() {
@@ -1955,8 +2005,9 @@ struct Parameters {
 ///   off 4 where it is 4): the block's bytes past the buffer, padding before the next buffer at a
 ///   multiple of 256 that no zeroing of the buffer reaches, which hold zero or the same device's
 ///   earlier bytes (a device's blocks are ranges of its own allocations), never another device's;
-/// - a `set_bytes` copy: its bytes, from its own first byte, at a multiple of `align` in the
-///   ring's buffer (`crate::ring`), with 0;
+/// - a `set_bytes` copy: its bytes, from its own first byte, whose device address is a multiple
+///   of `align` and whose offset in the ring's buffer is a multiple of the device's
+///   `minStorageBufferOffsetAlignment` (`crate::ring`), with 0;
 /// - nothing bound, or a buffer or a copy of no bytes: a null descriptor, with 0.
 fn view(slots: &[Slot], slot: u32, align: u64) -> (Descriptor, u32) {
     match slots.get(slot as usize) {
@@ -1969,7 +2020,7 @@ fn view(slots: &[Slot], slot: u32, align: u64) -> (Descriptor, u32) {
             ((reached, start, ahead + buffer.length()), word)
         }
         Some(Slot::Bytes(placed, length)) if *length > 0 => {
-            debug_assert!(placed.offset % align == 0);
+            debug_assert!(placed.address % align == 0);
             ((placed.buffer, placed.offset, u64::from(*length)), 0)
         }
         _ => (NULL, 0),
@@ -2147,7 +2198,9 @@ impl Building {
         // an owed barrier orders in either kind.
         let ordered = serial || owed.is_some();
         let mut depends = Depends::default();
+        let mut writes = false;
         for ([tracked, own], access) in accesses.each(interface).filter(|_| ordered) {
+            writes |= access.writes();
             let Some(on) = hazards.dependency(tracked, access) else {
                 continue;
             };
@@ -2161,9 +2214,12 @@ impl Building {
                 None => depends.shared = true,
             }
         }
+        // A read through an address outside every resource may have been of anything: it orders
+        // after every write before it and before every write after it.
         let unbound = ordered
             && ((interface.reads_unbound && hazards.wrote())
-                || (interface.writes_unbound && hazards.touched()));
+                || (interface.writes_unbound && hazards.touched())
+                || (writes && hazards.read_wild()));
         let conflict = serial && (depends.any() || unbound);
         if owed.is_some() || conflict || args {
             let cause = if depends.write {

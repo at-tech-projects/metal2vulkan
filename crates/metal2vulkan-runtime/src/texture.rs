@@ -48,6 +48,7 @@ use crate::device::{lock, Core, Device};
 use crate::error::{
     Error, Gap, Limit, Refusal, RenderPassKind, StorageElementCase, TextureBacking, TextureViewKind,
 };
+use crate::handed::{Aliases, Handed};
 use crate::hazard::HeapId;
 use crate::host_bytes::HostBytes;
 use crate::memory::{self, Block, BlockId, MemoryClass, Own};
@@ -58,6 +59,7 @@ use crate::shadow::{self, Area};
 use crate::staging::Stage;
 use crate::submit::Held;
 use crate::ImportHandle;
+use crate::PlaneLayout;
 use ash::vk;
 use metal2vulkan::device::FormatUsage;
 use metal2vulkan::metal::format::{self as formats, bicubic_texels_word, FormatEmulation};
@@ -250,10 +252,10 @@ pub(crate) struct TextureInner {
     view: Option<View>,
     /// How the image holds the pixel format, which a pass's clear value follows.
     emulation: FormatEmulation,
-    /// The image views render passes rendered into, one for each level and layer of the image
-    /// (`Texture::attachment`), kept until the texture is gone: at most its levels times its
-    /// slices.
-    attachments: Mutex<Vec<AttachmentView>>,
+    /// The image views render passes rendered into, one for each level, first layer and layer
+    /// count of the image a pass rendered into (`Texture::attachment`), kept until the texture is
+    /// gone or, past [`attachment_bound`], evicted while idle ([`AttachmentViews`]).
+    attachments: Mutex<AttachmentViews>,
     /// Its view of its image's shadow, where a draw may read an attachment through it on a device
     /// without the attachment feedback loop (`crate::shadow`): the sampled view's own type,
     /// mapping and range, and the view once a draw read through it, which its second element
@@ -324,8 +326,12 @@ impl ShadowView {
     }
 }
 
-/// An image view of one level and layer of a texture's image, for render passes.
-struct AttachmentView {
+/// An image view of one level and layers of a texture's image, for render passes: its texture's
+/// list holds it ([`AttachmentViews`]), and so does each command buffer not yet retired whose pass
+/// rendered into it, from that pass's begin (`crate::kept::ByKind::attachment_views`). A hold is
+/// taken only under the list's lock, so a view the lock finds with the list's count alone is idle,
+/// and stays idle while the lock is held.
+pub(crate) struct AttachmentView {
     level: u32,
     /// Its first layer: a slice, or a 3D image's depth plane.
     layer: u32,
@@ -333,10 +339,72 @@ struct AttachmentView {
     view: vk::ImageView,
 }
 
+impl crate::kept::Handle for Arc<AttachmentView> {
+    /// The view itself.
+    type Kept = Arc<AttachmentView>;
+
+    fn object(&self) -> &Arc<AttachmentView> {
+        self
+    }
+
+    fn address_of(object: &Arc<AttachmentView>) -> usize {
+        Arc::as_ptr(object) as usize
+    }
+}
+
+/// A texture's attachment views, each with the number of the last take that found or made it,
+/// and the number of the next take. At most [`attachment_bound`] of them: a view made past it
+/// first evicts the least recently taken views no command buffer holds, to the reaper, until the
+/// bound has room for it; where command buffers in flight hold every one, it evicts none, so the
+/// list holds the bound and what work not yet retired holds past it.
+#[derive(Default)]
+struct AttachmentViews {
+    views: Vec<(Arc<AttachmentView>, u64)>,
+    takes: u64,
+}
+
+/// The most attachment views `d`'s texture keeps: one for each level and slice a pass renders one
+/// layer of (each depth plane of a 3D texture's levels), and one more a level, a layered pass's
+/// view of its slices. So a cube's faces one by one and its six layered fit, and the views of
+/// other first slices and layer counts take the place of the least recently used.
+fn attachment_bound(d: &TextureDescriptor) -> usize {
+    let levels = d.mipmap_level_count as usize;
+    match d.texture_type {
+        TextureType::Type3D => (0..d.mipmap_level_count)
+            .map(|level| (d.depth >> level).max(1) as usize)
+            .sum(),
+        _ => levels * (slices(d) as usize + 1),
+    }
+}
+
+/// Evicts the least recently taken views of `views` that no command buffer holds, to the reaper,
+/// until `room` or fewer remain or none is idle. Called under the list's lock, so a view it finds
+/// idle stays so ([`AttachmentView`]).
+fn evict_idle(core: &Core, views: &mut Vec<(Arc<AttachmentView>, u64)>, room: usize) {
+    let mut evicted = Vec::new();
+    while views.len() > room {
+        let idle = (views.iter().enumerate())
+            .filter(|(_, (view, _))| Arc::strong_count(view) == 1)
+            .min_by_key(|(_, (_, taken))| *taken)
+            .map(|(at, _)| at);
+        let Some(at) = idle else {
+            break;
+        };
+        evicted.push(views.swap_remove(at).0.view);
+    }
+    if !evicted.is_empty() {
+        core.reaper.give(Job::Free(Free::AttachmentViews(evicted)));
+    }
+}
+
 /// A level and slices of a texture as a render pass attachment ([`Texture::attachment`]).
 pub(crate) struct Attachment {
     /// The image view of the level and layers, every aspect, with the identity swizzle.
     pub(crate) view: vk::ImageView,
+    /// The texture's view, `view`, as its list keeps it: a hold taken under the list's lock,
+    /// which the pass's command buffer keeps until it retires ([`AttachmentView`]). `None` for a
+    /// resolve image's view, which its texture keeps for its life.
+    pub(crate) held: Option<Arc<AttachmentView>>,
     pub(crate) image: vk::Image,
     /// The level and first layer in the image.
     pub(crate) level: u32,
@@ -354,8 +422,9 @@ pub(crate) struct Attachment {
     pub(crate) format: vk::Format,
     /// The image's samples, one bit (`VkSampleCountFlags`).
     pub(crate) samples: vk::SampleCountFlags,
-    /// The image renders as a linear colour attachment alone (`Image::linear_attachment`), so a
-    /// pass renders it only beside other such images ([`Gap::LinearPlanePass`]).
+    /// The image renders as a linear colour attachment alone (`Image::stand_ins`): a pass that
+    /// mixes it with another attachment renders it through its stand-in
+    /// ([`TextureObject::stand_in`]).
     pub(crate) linear: bool,
     /// The image is 3D: a barrier names its one layer ([`barrier_layers`]).
     pub(crate) volume: bool,
@@ -494,16 +563,16 @@ pub(crate) struct Image {
     view_formats: Vec<vk::Format>,
     /// The image is cube-compatible ([`Plan`]'s `cube`), so a cube view takes six of its layers.
     cube: bool,
-    /// A surface plane's `LINEAR` image whose format renders only through
-    /// `VK_FORMAT_FEATURE_2_LINEAR_COLOR_ATTACHMENT_BIT_NV` (`crate::surface`): Vulkan renders it
-    /// as a colour attachment only where every colour attachment of the pass is such an image,
-    /// which a pass's begin holds ([`Gap::LinearPlanePass`]). False for every other image.
-    linear_attachment: bool,
-    /// The layout its move home starts from: undefined; preinitialized for a texture over a buffer
-    /// in place, whose move home keeps the bytes (over a dma-buf's import, the layout of the
-    /// bytes the host wrote, which the move's acquire names, `foreign`). A Direct3D 11 plane's is
-    /// undefined too, the layout it is made in, which its first acquire names
-    /// ([`handed`](Self::handed)).
+    /// Of a surface plane's `LINEAR` image whose format renders only through
+    /// `VK_FORMAT_FEATURE_2_LINEAR_COLOR_ATTACHMENT_BIT_NV` (`crate::surface`), marked: Vulkan
+    /// renders it as a colour attachment only where every colour attachment of the pass is
+    /// `LINEAR`, so a pass that mixes it with another attachment renders or resolves into its
+    /// stand-in instead ([`StandIns`]). `None` for every other image.
+    stand_ins: Option<Box<StandIns>>,
+    /// The layout its move home starts from, the one it is made in: undefined; preinitialized for
+    /// a texture over a buffer in place, whose move home keeps the bytes the host wrote. Over a
+    /// dma-buf's import, undefined, as an image made with external memory info is, and its move
+    /// home is an acquire that names the general layout instead (`foreign`, [`homing`](Self::homing)).
     first: vk::ImageLayout,
     /// A heap texture's image placed over bytes another resource of its heap reaches
     /// (`crate::alias`): its move home waits for every earlier command's writes. False for every
@@ -515,14 +584,19 @@ pub(crate) struct Image {
     /// keep the bytes. `None` for every other image.
     foreign: Option<(vk::Buffer, u64, u64)>,
     /// An upload recorded its move from `first` to `home`. Read and set under the work lock. A
-    /// Direct3D 11 plane, which no upload moves, is set by its first acquire, which moves it from
-    /// `first`, recorded on the submit thread ([`handed`](Self::handed)), or by the consumer's
-    /// report of Direct3D 11's access, after which Vulkan takes it as general
-    /// ([`external_access`](Self::external_access)).
+    /// Direct3D 11 plane is made with it set: it owes no move, as each acquire takes it from the
+    /// general layout ([`handed`](Self::handed)). An exported surface's plane in place is moved
+    /// by its making's command buffer instead, on the submit thread ([`making_move`](Self::making_move)).
     homed: AtomicBool,
     /// How the move home zeroes it, for an image the runtime places for a texture of its own
     /// (`Source::Plain` and `Source::Managed`); `None` for every other image.
     zero: Option<Zero>,
+    /// The mark of the last release of a texture over it, its own or a view's ([`TextureInner`]'s
+    /// drop): what the work that could reach it through their views and set 1 had committed by
+    /// then. Its release waits for that, not for the commits made by the time its last holder,
+    /// one that kept it for its own work (an upload, a command buffer), let it go once that work
+    /// retired. `None` where no texture let go of it.
+    released: Mutex<Option<memory::Mark>>,
     /// A drawable's image ([`Device::new_drawable_texture`]): whose turn it is between the
     /// consumer's acquires and presents. `None` for every other image.
     drawable: Option<Drawable>,
@@ -597,6 +671,41 @@ impl Drop for Resolved {
     }
 }
 
+/// A marked plane's stand-ins (`Image`'s `stand_ins`): the optimal images a pass that mixes the
+/// plane with another attachment renders or resolves into in its place
+/// ([`TextureObject::stand_in`]), one for each format a pass viewed the plane in, made at the
+/// first such pass, kept for every later one and freed with the plane. So at most one for each
+/// format of the plane's image and its view list, each of the plane's size; the plane stand-ins
+/// gauges count them ([`Gauges::plane_stand_ins`](crate::Gauges::plane_stand_ins)).
+#[derive(Default)]
+pub(crate) struct StandIns {
+    made: Mutex<Vec<StandIn>>,
+}
+
+/// One stand-in of a marked plane: a 2D optimal image of one level and layer, of the format and
+/// size of the plane's attachment, with the colour attachment and both transfer usages, and its
+/// attachment view.
+struct StandIn {
+    core: Arc<Core>,
+    format: vk::Format,
+    image: vk::Image,
+    backing: Backing,
+    bytes: u64,
+    view: vk::ImageView,
+}
+
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        let free = Free::StandIn {
+            view: self.view,
+            image: self.image,
+            backing: self.backing,
+            bytes: self.bytes,
+        };
+        self.core.pool.release(&self.core, free);
+    }
+}
+
 /// A pass's resolve into a texture's resolve image (`Resolved`): the copy of what it resolved
 /// into the bytes shaders reach of the buffer the texture lies over, at the texture's pitch.
 pub(crate) struct ResolveCopy {
@@ -616,10 +725,19 @@ enum Under {
     Buffer { _buffer: Buffer },
     /// A surface plane's image in place ([`Device::new_exported_surface`]): the opaque
     /// handle's allocation it is bound in, or none for a dma-buf's plane on its own import; or
-    /// a Direct3D 11 texture's plane (`d3d11`, `Device::import_d3d11_surface`, on Windows).
+    /// a Direct3D 11 texture's plane (`d3d11`, `Device::import_d3d11_surface`, on Windows). Its
+    /// hand-overs name the other API's queue family `family` (`crate::handed`); an exported
+    /// surface's plane's hand over each resource that aliases the surface's memory with it
+    /// (`aliases`, `crate::handed::Aliases`).
     Surface {
         _block: Option<Arc<Block>>,
         d3d11: bool,
+        family: u32,
+        aliases: Option<Arc<Aliases>>,
+        /// An exported surface's plane's place in the surface's memory, which the surface's
+        /// buffer spans from its first byte ([`crate::Surface::buffer`]); `None` for a Direct3D
+        /// 11 plane.
+        laid: Option<PlaneLayout>,
     },
 }
 
@@ -744,52 +862,100 @@ impl Zeroing {
 }
 
 impl Image {
-    /// Adds the image to `planes` where it is a Direct3D 11 texture's plane
-    /// (`Device::import_d3d11_surface`, on Windows) not yet there: each `vkQueueSubmit2` that
-    /// reaches such an image hands it over at its start and its end ([`handed`](Self::handed)).
-    pub(crate) fn keep_plane(self: &Arc<Image>, planes: &mut Vec<Arc<Image>>) {
-        if self.d3d11_plane() && !planes.iter().any(|kept| Arc::ptr_eq(kept, self)) {
-            planes.push(Arc::clone(self));
+    /// Adds the image to `handed` where it is a surface's plane in memory another API shares (a
+    /// Direct3D 11 texture's, `Device::import_d3d11_surface` on Windows, or an exported
+    /// surface's in place) not yet there: each `vkQueueSubmit2` part that reaches such an image
+    /// hands it over at its start and its end ([`handed`](Self::handed)).
+    pub(crate) fn keep_handed(self: &Arc<Image>, handed: &mut Vec<Handed>) {
+        if self.surface() {
+            Handed::Image(Arc::clone(self)).keep(handed);
+        }
+    }
+
+    /// The resources that alias its memory, where it is an exported surface's plane in place
+    /// (`crate::handed::Aliases`).
+    pub(crate) fn aliases(&self) -> Option<&Arc<Aliases>> {
+        match &self._under {
+            Some(Under::Surface { aliases, .. }) => aliases.as_ref(),
+            _ => None,
         }
     }
 
     /// Whether it is a Direct3D 11 texture's plane (`Device::import_d3d11_surface`, on Windows).
-    fn d3d11_plane(&self) -> bool {
+    pub(crate) fn d3d11_plane(&self) -> bool {
         matches!(self._under, Some(Under::Surface { d3d11: true, .. }))
     }
 
-    /// A Direct3D 11 plane's hand-over between `VK_QUEUE_FAMILY_EXTERNAL` and the runtime's
-    /// queue family `family`, to the general layout
-    /// (`VUID-VkImageMemoryBarrier-srcQueueFamilyIndex-12332`, `...-dstQueueFamilyIndex-12331`):
-    /// its acquire (`acquire`), made visible to every later command, or its release, after every
-    /// earlier command's writes. The plane's first acquire recorded, where the consumer reported
-    /// no Direct3D 11 access before it ([`external_access`](Self::external_access)), names the
-    /// undefined layout it is made in as its old layout (`VUID-VkImageCreateInfo-pNext-01443`),
-    /// and every later one, and every release, the general layout. Recorded on the submit thread.
+    /// A surface plane's hand-over between the other API's queue family
+    /// (`VK_QUEUE_FAMILY_EXTERNAL`, or `VK_QUEUE_FAMILY_FOREIGN_EXT` for a dma-buf's plane) and
+    /// the runtime's queue family `family`, from and to the general layout, the first acquire
+    /// included (for a Direct3D 11 plane, `VUID-VkImageMemoryBarrier-srcQueueFamilyIndex-12332`,
+    /// `...-dstQueueFamilyIndex-12331`): its acquire (`acquire`), made visible to every later
+    /// command, or its release, after every earlier command's writes. Direct3D 11 made its
+    /// planes' memory, so it is the existing owner a first acquire takes it from, in the layout
+    /// Vulkan implies for it outside Vulkan, general (section 12.5.2, Table 17); the undefined
+    /// layout the image is made in is "a placeholder" (section 12.10.1), and naming it would let
+    /// the move discard what Direct3D 11 wrote (section 12.5.1). An exported surface's plane was
+    /// moved to the general layout and released at its making ([`making_move`](Self::making_move)), so its
+    /// every acquire follows a release of its own. Recorded on the submit thread.
     pub(crate) fn handed(&self, family: u32, acquire: bool) -> vk::ImageMemoryBarrier2<'static> {
         let (all, access) = (
             vk::PipelineStageFlags2::ALL_COMMANDS,
             vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
         );
-        let old = match acquire && !self.homed.swap(true, Ordering::Relaxed) {
-            true => self.first,
-            false => self.home,
+        let other = match self._under {
+            Some(Under::Surface { family, .. }) => family,
+            _ => vk::QUEUE_FAMILY_EXTERNAL,
         };
         let barrier = vk::ImageMemoryBarrier2::default()
-            .old_layout(old)
+            .old_layout(self.home)
             .new_layout(self.home)
             .image(self.image)
             .subresource_range(whole(self.aspects));
         match acquire {
-            true => (barrier.src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL))
+            true => (barrier.src_queue_family_index(other))
                 .dst_queue_family_index(family)
                 .dst_stage_mask(all)
                 .dst_access_mask(access),
             false => (barrier.src_queue_family_index(family))
-                .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                .dst_queue_family_index(other)
                 .src_stage_mask(all)
                 .src_access_mask(vk::AccessFlags2::MEMORY_WRITE),
         }
+    }
+
+    /// An exported surface's plane's move at its making (`crate::handed`), where it is still
+    /// owed: from the undefined layout it is made in to its home layout, general, within the
+    /// runtime's queue family, ahead of every later command, the making's release among them,
+    /// which then names the general layout as its old and new layout, as each later hand-over
+    /// does: a release's layouts are its acquire's (section 7.7.6). Recorded once, in the command
+    /// buffer at the head of the submission that takes its make's upload, over memory rt made
+    /// that no other API has touched yet: the other API's first access waits for that submission
+    /// ([`Surface::wait_until_ready`](crate::Surface::wait_until_ready)), so the move discards
+    /// nothing. `None` where an earlier making moved it. On the submit thread.
+    pub(crate) fn making_move(&self) -> Option<vk::ImageMemoryBarrier2<'static>> {
+        if self.homed.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        let all = vk::PipelineStageFlags2::ALL_COMMANDS;
+        let barrier = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(all)
+            .dst_stage_mask(all)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+            .old_layout(self.first)
+            .new_layout(self.home)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(self.image)
+            .subresource_range(whole(self.aspects));
+        Some(barrier)
+    }
+
+    /// For the device tests: its move from the layout it is made in to its home layout is still
+    /// owed.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn owes_home(&self) -> bool {
+        !self.homed.load(Ordering::Relaxed)
     }
 
     /// The image's move from the layout it is made in to its home layout, where no upload has
@@ -797,9 +963,9 @@ impl Image {
     /// for each acquire, [`Work::home`](crate::submit::Work::home)), with its zeroing between
     /// two moves where it has one ([`Zero`]). Under the work lock.
     pub(crate) fn homing(&self) -> Option<Homing> {
-        // A Direct3D 11 plane moves home in its first acquire, or is general after Direct3D 11's
-        // access ([`handed`](Self::handed)): no upload moves it.
-        if self.d3d11_plane() || self.homed.swap(true, Ordering::Relaxed) {
+        // A surface's plane is moved, where it owes a move, by its making's command buffer
+        // ([`making_move`](Self::making_move)).
+        if self.surface() || self.homed.swap(true, Ordering::Relaxed) {
             return None;
         }
         // A drawable's image moves home at each acquire: from the present layout after a present.
@@ -837,9 +1003,12 @@ impl Image {
             // from the other side, in one barrier. Vulkan makes "the contents of the underlying
             // memory accessible" by an acquire, of which the undefined layout the image is made in
             // is "a placeholder" ("the layout specified as part of this transition will be the
-            // true initial layout of the image"): preinitialized, the layout of linear bytes the
-            // host wrote. An acquire of one alone would leave undefined "the contents of any
-            // portion of another resource which aliases memory that is bound to" it.
+            // true initial layout of the image", section 12.10.1): the general layout, the one a
+            // hand-over of the runtime's names (`crate::handed`), in which a linear image and the
+            // buffer are host-accessible aliases that read the bytes alike (section 12.11). No
+            // image made with external memory info names the preinitialized layout. An acquire of
+            // one alone would leave undefined "the contents of any portion of another resource
+            // which aliases memory that is bound to" it.
             let Some((buffer, offset, size)) = self.foreign else {
                 return Some(Homing {
                     first,
@@ -847,6 +1016,7 @@ impl Image {
                     zero: None,
                 });
             };
+            let first = first.old_layout(self.home);
             let family = self.core.family;
             let acquire = vk::BufferMemoryBarrier2::default()
                 .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -898,14 +1068,6 @@ impl Image {
         matches!(self.zero, Some(Zero::Copy { .. }))
     }
 
-    /// A Direct3D 11 plane's access by Direct3D 11 has completed, as the consumer reports it
-    /// ([`Surface::external_writes_done`](crate::Surface::external_writes_done)): Vulkan takes it
-    /// as general from then on (section 12.5.2), so its next acquire names the general layout
-    /// ([`handed`](Self::handed)). On the host alone.
-    pub(crate) fn external_access(&self) {
-        self.homed.store(true, Ordering::Relaxed);
-    }
-
     /// Its move home is owed, recorded by the next upload that holds it ([`homing`](Self::homing)):
     /// a new image's, or a drawable's at each acquire. Under the work lock.
     pub(crate) fn owe_home(&self) {
@@ -918,7 +1080,8 @@ impl Image {
     /// that it and the buffer are aliases that interpret their bytes alike (Vulkan's memory
     /// aliasing); `transfer` for any other image.
     pub(crate) fn copy_layout(&self, transfer: vk::ImageLayout) -> vk::ImageLayout {
-        match self.first == vk::ImageLayout::PREINITIALIZED || self.surface() {
+        let in_place = self.first == vk::ImageLayout::PREINITIALIZED || self.foreign.is_some();
+        match in_place || self.surface() {
             true => self.home,
             false => transfer,
         }
@@ -976,10 +1139,11 @@ impl Image {
             usage: plan.usage,
             view_formats: plan.view_formats.clone(),
             cube: plan.cube,
-            linear_attachment: false,
+            stand_ins: None,
             first: vk::ImageLayout::UNDEFINED,
             over: false,
             homed: AtomicBool::new(false),
+            released: Mutex::new(None),
             zero: None,
             foreign: None,
             drawable: None,
@@ -993,6 +1157,9 @@ impl Image {
 
 impl Drop for Image {
     fn drop(&mut self) {
+        let released = (self.released.get_mut())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         let free = match self.shadow {
             true => Free::Shadow {
                 image: self.image,
@@ -1005,7 +1172,7 @@ impl Drop for Image {
                 backing: self.backing,
             },
         };
-        self.core.pool.release(&self.core, free);
+        self.core.pool.release_marked(&self.core, free, released);
     }
 }
 
@@ -1069,8 +1236,8 @@ impl Drop for TextureInner {
         let core = &self.core;
         let attachments =
             (self.attachments.get_mut()).unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !attachments.is_empty() {
-            let views = attachments.drain(..).map(|a| a.view).collect();
+        if !attachments.views.is_empty() {
+            let views = attachments.views.drain(..).map(|(a, _)| a.view).collect();
             core.reaper.give(Job::Free(Free::AttachmentViews(views)));
         }
         // A view's id and image are its parent's, which it keeps.
@@ -1131,6 +1298,13 @@ impl Drop for TextureInner {
             if !views.is_empty() {
                 core.pool.release(core, Free::LevelViews(views));
             }
+        }
+        // Last, after its elements and views: its image's release, wherever its last holder lets
+        // it go, waits for the work committed by now and goes after these.
+        if let Body::Image(image) = &self.body {
+            let mark = core.pool.mark();
+            let mut released = lock(&image.released);
+            *released = Some(released.map_or(mark, |earlier| earlier.later(mark)));
         }
     }
 }
@@ -1525,11 +1699,12 @@ impl Device {
             usage: swapchain.image_usage,
             view_formats: Vec::new(),
             cube: false,
-            linear_attachment: false,
+            stand_ins: None,
             first: vk::ImageLayout::UNDEFINED,
             over: false,
             // No move home until the consumer acquires it.
             homed: AtomicBool::new(true),
+            released: Mutex::new(None),
             foreign: None,
             zero: None,
             drawable: Some(Drawable {
@@ -1575,7 +1750,7 @@ impl Device {
             named: None,
             view: None,
             emulation: plan.emulation,
-            attachments: Mutex::new(Vec::new()),
+            attachments: Mutex::default(),
             shadow: None,
             levels: Mutex::new(None),
         };
@@ -1679,9 +1854,9 @@ impl Device {
                     (block, None) => (&block.memory, block.memory.class, buffer.offset()),
                 };
                 // The host reaches the image's memory too: general, from preinitialized, the
-                // layout of bytes the host wrote; over a dma-buf's import, by its acquire
-                // (`Image::homing`).
-                first = vk::ImageLayout::PREINITIALIZED;
+                // layout of bytes the host wrote. Over a dma-buf's import the image is made with
+                // the import's handle, so undefined (`VUID-VkImageCreateInfo-pNext-01443`), and
+                // its acquire names the general layout (`Image::homing`).
                 home = vk::ImageLayout::GENERAL;
                 #[cfg(unix)]
                 let reimport = {
@@ -1699,7 +1874,10 @@ impl Device {
                         let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
                         (memory_type, Some(handle), modifier)
                     }
-                    _ => (core.memory_type(class), None, false),
+                    _ => {
+                        first = vk::ImageLayout::PREINITIALIZED;
+                        (core.memory_type(class), None, false)
+                    }
                 };
                 let rows = u64::from(d.height) * bytes_per_row;
                 let reach = (usage.contains(TextureUsage::RENDER_TARGET))
@@ -1727,6 +1905,13 @@ impl Device {
         // SAFETY: the device is live, and `plan` was checked against its image format query; a
         // heap's or a buffer's block is the device's, and the texture holds it.
         let mut made = unsafe { make(core, &d, &shape, &plan, bind) };
+        // Where the linear image with the feedback usage does not lie as the texture's bytes do,
+        // the one without it may: a draw then reads it through its shadow (`Plan::linear_loop`).
+        if matches!(made, Err(Unmade::Unfit(_))) && plan.linear_loop {
+            plan.linear_loop = false;
+            // SAFETY: as above; the plan without the usages its query was asked with first.
+            made = unsafe { make(core, &d, &shape, &plan, bind) };
+        }
         // Where the device's linear image does not take the texture's layout, an image of its own
         // that the submissions copy the bytes into and back.
         if let (Err(Unmade::Unfit(cause)), Some(named)) = (&made, &mut named) {
@@ -1743,9 +1928,10 @@ impl Device {
         core.counters.rise(Gauge::Textures);
         // A clear zeroes it in its move home.
         let zero = placed.then(|| Zero::of(&plan, d.mipmap_level_count, &shape));
-        // An image in place over a buffer is the buffer's linear image, of no feedback usage
-        // (`Plan::linear_usage`); any other keeps its home, shader-read-only or general, which a
-        // pass moves it from to the feedback layout and back.
+        // An image in place over a buffer is the buffer's linear image, which keeps its home,
+        // general, as any other keeps its own, shader-read-only or general: a pass moves it from
+        // there to the feedback layout and back where it took the feedback usage
+        // (`Plan::linear_loop`).
         let laid_over = named.as_ref().is_some_and(|n| n.form == Form::InPlace);
         // A pass resolves into a linear image in place where its subresource lies within its
         // own rows and the buffer, as a resolve may write back any byte of it (Vulkan's
@@ -1762,15 +1948,17 @@ impl Device {
                 let layout = unsafe { core.device.get_image_subresource_layout(image, color) };
                 in_reach(layout.size, Some(reach))
             });
-        // On a device without the feedback loop, a draw reads such an image through its shadow;
-        // so it does an image in place over a buffer on any device, which takes no feedback usage
-        // (`Plan::linear_usage`), where the device makes its shadow, as a surface plane in place
-        // without the usage does (`crate::surface`). x86Sim: on RADV a target over a buffer of a
-        // dma-buf import is in place, and Core Animation's blend-mode draws, which read their own
-        // target, were refused (SwiftUI's `difference` and `multiply` drew nothing).
-        let attachment_reads = plan.attachment_reads
-            && (!laid_over || (plan.reads_attachments(core) && plan.shadow_offered(core, &shape)));
-        let shadowing = (attachment_reads && (laid_over || !core.feedback_loop)).then(|| {
+        // A draw reads such an image through the feedback loop where it took the feedback usage,
+        // on a device with the loop; else through its shadow, where the device makes one for the
+        // linear image in place, as it does for the image of its own of a device without the loop
+        // (`plan`).
+        let looped = match laid_over {
+            true => plan.linear_loop,
+            false => core.feedback_loop,
+        };
+        let attachment_reads =
+            plan.attachment_reads && (looped || !laid_over || plan.shadow_offered(core, &shape));
+        let shadowing = (attachment_reads && !looped).then(|| {
             Box::new(Shadowing {
                 made: (d, shape, plan.shadow()),
                 shadow: Mutex::new(None),
@@ -1818,11 +2006,12 @@ impl Device {
             },
             view_formats: plan.view_formats.clone(),
             cube: plan.cube,
-            linear_attachment: false,
+            stand_ins: None,
             first,
             over: place.as_ref().is_some_and(|place| place.over()),
             foreign,
             homed: AtomicBool::new(false),
+            released: Mutex::new(None),
             zero,
             drawable: None,
             _under: block,
@@ -1867,7 +2056,7 @@ impl Device {
             named,
             view: None,
             emulation: plan.emulation,
-            attachments: Mutex::new(Vec::new()),
+            attachments: Mutex::default(),
             shadow,
             levels: Mutex::new(None),
         };
@@ -1979,6 +2168,14 @@ struct Plan {
     /// extent ([`check_over`]). Its layout is the one it has without it on every venue counted
     /// (`RenderPassKind::ResolveUsage`), so no texture leaves its place for it.
     linear_resolves: bool,
+    /// The linear image of a texture in place over a buffer takes the sampled and feedback usages
+    /// too, so that a draw reads it as an attachment of its own pass through the attachment
+    /// feedback loop, as it reads an image of its own (`attachment_reads`): where the plan reads
+    /// attachments, the device has the loop, its linear tiling's features sample the format and
+    /// its image format query makes the linear image with them at the texture's extent
+    /// ([`check_over`]). Where the image with them does not lie as the texture's bytes do, it is
+    /// made without them, in place, and a draw reads it through its shadow.
+    linear_loop: bool,
 }
 
 impl Plan {
@@ -1992,10 +2189,10 @@ impl Plan {
     }
 
     /// The usage of a linear image of the plan, over a buffer in place: without the feedback
-    /// usage, as no pass moves it to the feedback layout, and without the sampled usage where
-    /// shaders do not read the texture, as a colour render target takes it for attachment reads
-    /// alone; with the colour attachment usage where a pass resolves into it
-    /// (`linear_resolves`).
+    /// usage, and without the sampled usage where shaders do not read the texture, as a colour
+    /// render target takes it for attachment reads alone, but where a draw reads it through the
+    /// attachment feedback loop (`linear_loop`), which takes both; with the colour attachment
+    /// usage where a pass resolves into it (`linear_resolves`).
     fn linear_usage(&self) -> vk::ImageUsageFlags {
         let mut usage = self.usage & !vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
         if !self.read {
@@ -2003,6 +2200,10 @@ impl Plan {
         }
         if self.linear_resolves {
             usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        }
+        if self.linear_loop {
+            usage |=
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
         }
         usage
     }
@@ -2049,6 +2250,7 @@ impl Plan {
             attachment_reads: false,
             resolves: false,
             linear_resolves: false,
+            linear_loop: false,
             view_formats: self.view_formats.clone(),
             ..*self
         }
@@ -2063,6 +2265,7 @@ impl Plan {
             storage: false,
             attachment_reads: false,
             linear_resolves: false,
+            linear_loop: false,
             ..self.unextended()
         }
     }
@@ -2333,6 +2536,15 @@ fn check_over(
         },
         Laid::Own => Laid::Own,
     };
+    // In place, its linear image takes the sampled and feedback usages where draws read it as an
+    // attachment of its own pass, the device has the attachment feedback loop, its tiling's
+    // features sample the format and the query makes the image with them; else a draw reads it
+    // through its shadow (`Plan::linear_loop`).
+    let sampled = linear.contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE);
+    if !spilled && extent && features && plan.attachment_reads && core.feedback_loop && sampled {
+        plan.linear_loop = true;
+        plan.linear_loop = fits(linear_extent(core, shape, plan, laid.handle()));
+    }
     Ok(if spilled {
         Err(OverCause::Spilled)
     } else if !extent {
@@ -2375,7 +2587,8 @@ enum Laid {
     Own,
     /// A dma-buf's one import (`Device::import_dma_buf`, on Unix), in its memory type: the image
     /// is made for the dma-buf, undefined, and its move home acquires the bytes from the foreign
-    /// queue family, preinitialized ([`Image::homing`]).
+    /// queue family, from the general layout ([`Image::homing`]). x86Sim: `modifier`, made of
+    /// DRM_FORMAT_MOD_LINEAR where the device's linear tiling takes no image for the dma-buf.
     DmaBuf { memory_type: u32, modifier: bool },
 }
 
@@ -3212,6 +3425,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
         cube: false,
         resolves: false,
         linear_resolves: false,
+        linear_loop: false,
     })
 }
 
@@ -3428,6 +3642,7 @@ enum Source<'a> {
 }
 
 /// Where [`make`] binds the image.
+#[derive(Clone, Copy)]
 enum Bind {
     /// A place in a texture block, or memory of its own.
     Pooled,
@@ -4897,7 +5112,7 @@ impl Texture {
                 extended,
             }),
             emulation: plan.emulation,
-            attachments: Mutex::new(Vec::new()),
+            attachments: Mutex::default(),
             shadow,
             levels: Mutex::new(None),
         };
@@ -4963,7 +5178,9 @@ impl Texture {
     /// argument buffer or any bytes it reads as an ID, reads element 0 of set 1's texture arrays,
     /// the null descriptor, as Metal's nil texture: zeros, sizes of 0, and writes dropped. A bind
     /// of a texture reached through its views alone to a function's texture slot is refused
-    /// ([`Refusal::TextureWithoutIndex`]); nothing refuses its ID written into bytes.
+    /// ([`Refusal::TextureWithoutIndex`]); a texture no shader reaches binds, and a dispatch or
+    /// draw whose function uses its slot is [`Refusal::TextureUsageAtSlot`]; nothing refuses its
+    /// ID written into bytes.
     pub fn gpu_resource_id(&self) -> ResourceId {
         TextureObject::gpu_resource_id(self)
     }
@@ -5514,7 +5731,7 @@ pub(crate) trait TextureObject {
     /// `level` and the `layers` slices from `slice` of the texture as a render pass attachment:
     /// the image view of that one level and those layers of its image (a 2D view of one layer, a
     /// 2D array view of more), every aspect, with the identity swizzle, made at the first pass
-    /// that renders into it and kept with the texture. A 3D texture's attachment, where the
+    /// that renders into it and kept with the texture, within its bound ([`AttachmentViews`]). A 3D texture's attachment, where the
     /// attachment takes a depth plane (`plane`, a color attachment's `depthPlane`) and the pass
     /// renders one layer, is that plane of the level: a 2D view of the plane, which its image's
     /// 2D-array compatibility gives (`Plan::flags`); `plane` is read of no other type, as Metal
@@ -5643,6 +5860,7 @@ pub(crate) trait TextureObject {
         };
         let attachment = Attachment {
             view,
+            held: None,
             image,
             level: 0,
             layer: 0,
@@ -5663,6 +5881,77 @@ pub(crate) trait TextureObject {
             texel,
         };
         Ok((attachment, Some(copy)))
+    }
+
+    /// The stand-in of the texture's marked plane image for its attachment `a`, of `a`'s format
+    /// and its level's size, and the stand-in's attachment view: the optimal image a pass that
+    /// mixes the plane with another attachment renders or resolves into in the plane's place
+    /// (`crate::pass`), made at the first such pass in that format (counted in
+    /// [`Gauges::plane_stand_ins`](crate::Gauges::plane_stand_ins) and its bytes), kept with the
+    /// plane for every later one and freed with it ([`StandIns`]).
+    ///
+    /// Err: what a 2D Private render target of the texture's pixel format and that size refuses
+    /// as [`Device::new_texture`] makes it; [`Gap::RenderPass`] of [`RenderPassKind::TextureType`]
+    /// where that render target's image is of another format than the attachment's;
+    /// [`Error::Vulkan`] where its image or view cannot be made.
+    fn stand_in(&self, a: &Attachment) -> Result<(vk::ImageView, vk::Image), Error> {
+        let object = self.object();
+        let stand_ins = (object.image_of())
+            .and_then(|image| image.stand_ins.as_deref())
+            .expect("a stand-in is asked only of a marked plane's attachment");
+        let mut made = lock(&stand_ins.made);
+        if let Some(kept) = made.iter().find(|kept| kept.format == a.format) {
+            return Ok((kept.view, kept.image));
+        }
+        let pixel_format = object.descriptor.pixel_format;
+        let mut d =
+            TextureDescriptor::new(TextureType::Type2D, pixel_format, a.extent[0], a.extent[1]);
+        d.usage = TextureUsage::RENDER_TARGET;
+        d.storage_mode = StorageMode::Private;
+        let (shape, usage) = own_checks(&d)?;
+        let core = &object.core;
+        // A stand-in is rendered, resolved into and copied alone: it takes no sampled or storage
+        // view, which `make` makes where the plan has one.
+        let plan = Plan {
+            sampled: None,
+            storage: false,
+            twin: None,
+            ..plan(core, &d, usage, &shape)?
+        };
+        if plan.format != a.format {
+            return Err(Error::Unsupported(Gap::RenderPass {
+                kind: RenderPassKind::TextureType,
+            }));
+        }
+        // SAFETY: the device is live, and the plan was checked against its image format query.
+        let (image, backing, bytes, _, _) = unsafe { make(core, &d, &shape, &plan, Bind::Pooled) }
+            .map_err(|unmade| unmade.error(&d))?;
+        core.counters.rise(Gauge::PlaneStandIns);
+        core.counters.rise_by(Gauge::PlaneStandInBytes, bytes);
+        let mut stand_in = StandIn {
+            core: Arc::clone(core),
+            format: plan.format,
+            image,
+            backing,
+            bytes,
+            view: vk::ImageView::null(),
+        };
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let identity = vk::ComponentMapping::default();
+        let kind = vk::ImageViewType::TYPE_2D;
+        // SAFETY: the image is bound, 2D of one level and layer, of the plan's format, with the
+        // attachment usage that a render target's plan gives it; a refusal frees it as
+        // `stand_in` drops.
+        stand_in.view = unsafe { image_view(core, image, kind, a.format, identity, range, None) }?;
+        let kept = (stand_in.view, stand_in.image);
+        made.push(stand_in);
+        Ok(kept)
     }
 
     /// `level` and the `layers` slices from `slice` of the texture, or a 3D texture's depth plane
@@ -5733,14 +6022,19 @@ pub(crate) trait TextureObject {
                 }))
             }
         };
-        let mut views = lock(&self.object().attachments);
-        let kept = (views.iter())
-            .find(|a| a.level == level_in_image && a.layer == first && a.layers == layers)
-            .map(|a| a.view);
-        let view = match kept {
-            Some(view) => view,
+        let mut kept = lock(&self.object().attachments);
+        let take = kept.takes;
+        kept.takes += 1;
+        let found = (kept.views.iter_mut())
+            .find(|(a, _)| a.level == level_in_image && a.layer == first && a.layers == layers);
+        let held = match found {
+            Some((held, taken)) => {
+                *taken = take;
+                Arc::clone(held)
+            }
             None => {
                 let core = &self.object().core;
+                evict_idle(core, &mut kept.views, attachment_bound(d).saturating_sub(1));
                 let range = vk::ImageSubresourceRange {
                     aspect_mask: image.aspects,
                     base_mip_level: level_in_image,
@@ -5769,17 +6063,20 @@ pub(crate) trait TextureObject {
                     )
                 }?;
                 core.counters.rise(Gauge::AttachmentViews);
-                views.push(AttachmentView {
+                let held = Arc::new(AttachmentView {
                     level: level_in_image,
                     layer: first,
                     layers,
                     view,
                 });
-                view
+                kept.views.push((Arc::clone(&held), take));
+                held
             }
         };
+        drop(kept);
         Ok(Attachment {
-            view,
+            view: held.view,
+            held: Some(held),
             image: image.image,
             level: level_in_image,
             layer,
@@ -5790,7 +6087,7 @@ pub(crate) trait TextureObject {
             extent: [(d.width >> level).max(1), (d.height >> level).max(1)],
             format: self.object().format,
             samples: vk::SampleCountFlags::from_raw(d.sample_count),
-            linear: image.linear_attachment,
+            linear: image.stand_ins.is_some(),
         })
     }
 
@@ -6000,16 +6297,20 @@ pub(crate) trait TextureObject {
         })
     }
 
-    /// What holds its texels: a buffer's bytes for a texture buffer and a texture over a buffer,
-    /// else what holds its image; a view's are its parent's.
+    /// What holds its texels: a buffer's bytes for a texture buffer and a texture over a buffer
+    /// (in place or through the image the runtime copies them into), else what holds its image; a
+    /// Managed texture's are its image's, the bytes the consumer names being a copy beside it, as
+    /// Metal answers a Managed texture's `buffer` with nil; a view's are its parent's.
     fn backing(&self) -> TextureBacking {
         let inner = match &self.object().view {
             Some(view) => &view.parent,
             None => self.object(),
         };
-        match (&inner.named, &inner.body) {
-            (Some(_), _) | (None, Body::Texels(_)) => TextureBacking::Buffer,
-            (None, Body::Image(image)) => match (&image._under, image.backing) {
+        let over_buffer = (inner.named.as_ref()).is_some_and(|named| named.form != Form::Managed);
+        match &inner.body {
+            _ if over_buffer => TextureBacking::Buffer,
+            Body::Texels(_) => TextureBacking::Buffer,
+            Body::Image(image) => match (&image._under, image.backing) {
                 (Some(Under::Buffer { .. }), _) => TextureBacking::Buffer,
                 (Some(Under::Surface { d3d11: true, .. }), _) => TextureBacking::D3d11,
                 (Some(Under::Surface { .. }), _) => TextureBacking::SurfacePlane,
@@ -6022,6 +6323,16 @@ pub(crate) trait TextureObject {
     /// Whether it reads through a swizzle other than each channel's own.
     fn swizzled(&self) -> bool {
         TextureInner::reads(self.object()) != TextureSwizzleChannels::DEFAULT
+    }
+
+    /// The usage a function's use of it at a texture slot asks of it
+    /// (`crate::pipeline::slot_usage`, [`Refusal::TextureUsageAtSlot`]): its descriptor's, Metal's
+    /// unknown usage as the four uses Metal answers for it. A view's descriptor reports its base
+    /// texture's usage, a view made with a swizzle included, whose write runs and stores the
+    /// texels unswizzled (the runtime's known gap of swizzles), where Metal answers such a view's
+    /// usage as `ShaderRead` and `PixelFormatView` alone and its validation stops the write.
+    fn metal_usage(&self) -> TextureUsage {
+        usage_taken(&self.object().descriptor)
     }
 
     /// Its level count as a function's `get_num_mip_levels` of a storage texture and the bounds of
@@ -6111,6 +6422,27 @@ pub(crate) trait TextureObject {
             buffer,
             offset: at + place.offset,
             pitch: place.bytes_per_row,
+        })
+    }
+
+    /// Of an exported surface's plane in place (and its views), where its texels lie in
+    /// `buffer`'s bytes, where `buffer` is on the surface's memory, which the plane's image
+    /// aliases ([`crate::Surface::buffer`]); `None` for any other texture or buffer.
+    fn rows_in(&self, buffer: &impl BufferObject) -> Option<Rows> {
+        let image = self.object().image_of()?;
+        let Some(Under::Surface {
+            aliases: Some(aliases),
+            laid: Some(laid),
+            ..
+        }) = &image._under
+        else {
+            return None;
+        };
+        let (buffer, offset) = buffer.surface_range(aliases, laid.offset)?;
+        Some(Rows {
+            buffer,
+            offset,
+            pitch: laid.row_pitch,
         })
     }
 
@@ -6210,6 +6542,15 @@ pub(crate) trait TextureObject {
             },
         };
         Some((&named.buffer, copy))
+    }
+
+    /// For the device tests: the attachment views it keeps, each its level and first layer in the
+    /// image and its layer count, in no order.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    fn attachment_views(&self) -> Vec<(u32, u32, u32)> {
+        (lock(&self.object().attachments).views.iter())
+            .map(|(a, _)| (a.level, a.layer, a.layers))
+            .collect()
     }
 
     /// For the device tests: the bytes its image's memory requirements name.
@@ -6655,7 +6996,7 @@ impl Device {
             named: Some(named),
             view: None,
             emulation: FormatEmulation::Direct,
-            attachments: Mutex::new(Vec::new()),
+            attachments: Mutex::default(),
             shadow: None,
             levels: Mutex::new(None),
         };
@@ -6728,13 +7069,19 @@ pub(crate) struct SurfaceImage {
     pub(crate) view_formats: Vec<vk::Format>,
     pub(crate) block: Option<Arc<Block>>,
     /// A Direct3D 11 texture's (`Device::import_d3d11_surface`, on Windows): no upload moves its
-    /// image, made undefined: its first acquire moves it to the general layout, or Vulkan takes
-    /// it as general after Direct3D 11's access (section 12.5.2, [`Image::handed`]).
+    /// image, made undefined as a placeholder; each acquire takes it from the general layout,
+    /// the layout Vulkan implies for it outside Vulkan (section 12.5.2, [`Image::handed`]).
     pub(crate) d3d11: bool,
+    /// The other API's queue family, which its hand-overs name (`crate::handed`):
+    /// `VK_QUEUE_FAMILY_EXTERNAL`, or `VK_QUEUE_FAMILY_FOREIGN_EXT` for a dma-buf's plane.
+    pub(crate) family: u32,
     /// The image is `LINEAR` and its format renders only through
     /// `VK_FORMAT_FEATURE_2_LINEAR_COLOR_ATTACHMENT_BIT_NV` (`crate::surface::Query::plane`):
-    /// the image is marked ([`Image`]'s `linear_attachment`).
+    /// the image is marked ([`Image`]'s `stand_ins`).
     pub(crate) linear_attachment: bool,
+    /// An exported surface's plane's place in the surface's memory; `None` for a Direct3D 11
+    /// plane.
+    pub(crate) laid: Option<PlaneLayout>,
 }
 
 /// Destroys a surface plane's image not wrapped in a texture, and frees its own import.
@@ -6774,12 +7121,14 @@ impl Device {
     }
 
     /// The texture of a surface plane's image, at `index` as for [`Device::new_texture`]: its
-    /// home layout general, from undefined in the next upload, which goes ahead of every command
-    /// buffer committed after the make, or, a Direct3D 11 texture's, from undefined in its first
-    /// acquire or general after Direct3D 11's access ([`Image::handed`]). Its format is the
+    /// home layout general, from undefined at its making, which the surface's make owes the
+    /// submission that takes its upload ([`Image::making_move`]), or, a Direct3D 11 texture's, general
+    /// as each acquire takes it, with no move ([`Image::handed`]). Its format is the
     /// descriptor's, a view of the image's own where they differ. The texture holds the image,
     /// which its drop frees with its memory. It takes `unit`'s id in the hazard sets, the
-    /// surface's ([`HeapId::unit`]).
+    /// surface's ([`HeapId::unit`]). An exported surface's plane in place takes the surface's
+    /// `aliases`, which the caller joins it to (`crate::handed::Aliases`); a Direct3D 11 plane
+    /// none.
     ///
     /// Err: [`Refusal::TextureIndex`]; [`Gap::SurfaceUsage`] for a usage the texture's uses ask
     /// that the image lacks; [`Error::Vulkan`] where a view cannot be made; what the texture's
@@ -6790,6 +7139,7 @@ impl Device {
         index: Option<u32>,
         made: SurfaceImage,
         unit: Arc<HeapId>,
+        aliases: Option<Arc<Aliases>>,
     ) -> Result<Texture, Error> {
         let core = self.core();
         let d = *descriptor;
@@ -6871,18 +7221,22 @@ impl Device {
             usage: made.usage,
             view_formats: made.view_formats,
             cube: false,
-            linear_attachment: made.linear_attachment,
+            stand_ins: made.linear_attachment.then(Box::default),
             first: vk::ImageLayout::UNDEFINED,
             over: false,
-            // A Direct3D 11 plane's move from undefined is its first acquire's, or its access by
-            // Direct3D 11 makes it general: no upload moves it (`Image::handed`).
-            homed: AtomicBool::new(false),
+            // A Direct3D 11 plane owes no move: each acquire takes it from the general layout
+            // (`Image::handed`). An exported one's is its making's (`Image::making_move`).
+            homed: AtomicBool::new(general),
+            released: Mutex::new(None),
             foreign: None,
             zero: None,
             drawable: None,
             _under: Some(Under::Surface {
                 _block: made.block,
                 d3d11: general,
+                family: made.family,
+                aliases,
+                laid: made.laid,
             }),
         });
         let shadow = ShadowView::of(&image, &plan, index, shape.view_type, whole);
@@ -6893,8 +7247,8 @@ impl Device {
                 let element = sampled.filter(|_| plan.read).map(|view| (view, home));
                 let looped = sampled.filter(|_| image.looped());
                 // SAFETY: the texture's views are live; its image is in its home layout whenever
-                // work uses it: the upload that moves it goes ahead of that work, or its acquire
-                // does, or it is general after the other API's access.
+                // work uses it: its making's command buffer moves it ahead of that work, or its
+                // acquire takes it general.
                 let owner = unsafe {
                     (core.arrays).place_texture(
                         &core.device,
@@ -6925,7 +7279,7 @@ impl Device {
             named: None,
             view: None,
             emulation: plan.emulation,
-            attachments: Mutex::new(Vec::new()),
+            attachments: Mutex::default(),
             shadow,
             levels: Mutex::new(None),
         };
@@ -6933,15 +7287,9 @@ impl Device {
             inner: Arc::new(inner),
             device: self.clone(),
         };
-        // For the device tests: the plane's texture apart from its move home, which takes the work
-        // lock ([`crate::surface::steps`]).
+        // For the device tests: the plane's texture ([`crate::surface::steps`]).
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         crate::surface::steps::mark("plane texture");
-        if !general {
-            core.work.home(core, texture.inner.imaged())?;
-        }
-        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-        crate::surface::steps::mark("plane home");
         Ok(texture)
     }
 }
@@ -6952,10 +7300,19 @@ impl Texture {
         Arc::clone(self.inner.imaged())
     }
 
-    /// Adds its image to `planes` where it is a Direct3D 11 plane's ([`Image::keep_plane`]).
-    pub(crate) fn keep_plane(&self, planes: &mut Vec<Arc<Image>>) {
+    /// Adds to `handed` what of it lies in memory another API shares (`crate::handed`): its
+    /// image, where it is a surface's plane ([`Image::keep_handed`]), or the exported block of
+    /// the buffer it lies over, where it is a texture over a buffer in one, whose copies in and
+    /// back read and write that block.
+    pub(crate) fn keep_handed(&self, handed: &mut Vec<Handed>) {
         if let Some(image) = self.inner.image_of() {
-            image.keep_plane(planes);
+            image.keep_handed(handed);
+        }
+        if let Some(buffer) = self.inner.over() {
+            let (block, _) = buffer.held();
+            if block.memory.handed_family().is_some() {
+                Handed::Block(Arc::clone(block)).keep(handed);
+            }
         }
     }
 }

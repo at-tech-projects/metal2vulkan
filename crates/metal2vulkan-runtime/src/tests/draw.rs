@@ -11,6 +11,11 @@
 //!     to its pixels. The pass is one submission, its two barriers and the segment's end, makes no
 //!     pipeline and copies no byte of the runtime's own; a memory barrier after draws that wrote
 //!     no memory records nothing.
+//!   - viewports past the device's `viewportBoundsRange` or `maxViewportDimensions`, on one side
+//!     each, and a mirrored one and one with depths past `[0, 1]`, all over no pixel of the
+//!     target, draw nothing, set alone or among several, and a draw after them through a
+//!     viewport that fits lands where Metal puts it; a viewport wider than the device's largest,
+//!     over the target, is refused.
 //!   - 2,000 draws in one encoder move none of the device's counters while it is open; its end
 //!     adds the pass, the push and the 1,999 pushes held.
 //!   - on a GPU, the lock budget (`crate::tests::locks`): 2,000 draws more in a recording, and
@@ -67,7 +72,8 @@
 //!     is recorded, and 16-bit indices there draw.
 //!   - what Metal refuses is refused, and what a draw does not build is a gap: no pipeline state,
 //!     a pipeline state of other formats than the pass's, a depth test, a stencil test without a
-//!     stencil attachment, a misaligned index offset, a non-finite viewport and a mirrored one.
+//!     stencil attachment, a misaligned index offset, a non-finite viewport and a mirrored one over
+//!     the target.
 //!   - a pass with a visibility result buffer draws, its command buffer keeps the buffer until it
 //!     retires, and its bytes stay as they were; `Disabled` at any offset records nothing, and the
 //!     pass takes the submission, barrier and pass one without the buffer takes (`Boolean` and
@@ -420,6 +426,131 @@ pub(crate) mod on_device {
             });
             assert_eq!(read(&color, 4), want, "{name}: the texels");
             println!("{name}: three draws in one pass, 1 barrier, no pipeline made");
+        });
+    }
+
+    /// A viewport past the device's `viewportBoundsRange` or `maxViewportDimensions`, or with a
+    /// negative width or a depth range past `[0, 1]`, that covers no pixel of the render area
+    /// draws nothing, as Metal draws nothing through it, and a draw after it through a viewport
+    /// that fits lands where Metal puts it; one past the device's limits that covers a pixel is
+    /// refused. The layer checks each viewport recorded against `VkViewport`'s valid usage
+    /// (`VUID-VkViewport-x-01232` and the rest).
+    #[test]
+    fn every_device_draws_nothing_through_a_viewport_past_its_bounds() {
+        let Some(library) = examples() else {
+            return;
+        };
+        let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        each_device("viewport_past_bounds", |name, _, device| {
+            let limits = &device.core().limits;
+            let [low, high] = limits.viewport_bounds.map(f64::from);
+            let [wide, tall] = limits.max_viewport.map(f64::from);
+            let state = state(name, &device, &d);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let color = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(4).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            draw(encoder.set_render_pipeline_state(&state));
+            draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+            draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+            encoder.set_cull_mode(CullMode::None);
+            let side = f64::from(SIDE);
+            let at = |x, y, width, height| Viewport {
+                origin_x: x,
+                origin_y: y,
+                width,
+                height,
+                znear: 0.0,
+                zfar: 1.0,
+            };
+            // Each past one of the device's limits, over no pixel of the target: an origin whose
+            // x plus the width passes the range's top (a WebGL page's far viewport), an origin
+            // below the range's bottom, the same two in y, a flipped one whose origin passes the
+            // top, and one wider, and one taller, than the device's largest viewport; then the
+            // other two Vulkan takes in no form, over no pixel either: a negative width and a
+            // depth range past `[0, 1]`.
+            let past = [
+                (
+                    "x plus width past the range",
+                    at(high - 4.0, 0.0, side, side),
+                ),
+                ("x below the range", at(low - 2.0 * side, 0.0, side, side)),
+                (
+                    "y plus height past the range",
+                    at(0.0, high - 4.0, side, side),
+                ),
+                ("y below the range", at(0.0, low - 2.0 * side, side, side)),
+                (
+                    "a flipped y past the range",
+                    at(0.0, high + 4.0, side, -side),
+                ),
+                (
+                    "wider than the largest",
+                    at(-(wide + 2.0), 0.0, wide + 1.0, side),
+                ),
+                (
+                    "taller than the largest",
+                    at(0.0, -(tall + 2.0), side, tall + 1.0),
+                ),
+                (
+                    "a mirrored one left of the target",
+                    at(0.0, 0.0, -side, side),
+                ),
+                (
+                    "depths past [0, 1] left of the target",
+                    Viewport {
+                        zfar: 2.0,
+                        ..at(-2.0 * side, 0.0, side, side)
+                    },
+                ),
+            ];
+            for (case, viewport) in past {
+                (encoder.set_viewport(viewport))
+                    .unwrap_or_else(|error| panic!("{name}: {case}: {error}"));
+                // The whole of clip space, in white.
+                draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
+            }
+            // Through several, the function selecting none: viewport 0, past the range.
+            draw(encoder.set_viewports(&[past[0].1, at(0.0, 0.0, side, side)]));
+            draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
+            // Wider than the largest, over the target: no Vulkan viewport maps clip space as it
+            // does.
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    encoder.set_viewport(at(-wide / 2.0, 0.0, wide + side, side))
+                ),
+                format!(
+                    "{:?}",
+                    Err::<(), _>(Error::Unsupported(Gap::Draw {
+                        kind: DrawKind::Viewport
+                    }))
+                ),
+                "{name}: a viewport wider than the largest, over the target"
+            );
+            // The whole of clip space in blue, through the left half's viewport.
+            draw(encoder.set_viewport(at(0.0, 0.0, side / 2.0, side)));
+            draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let want = texels(|x, _| match x < SIDE / 2 {
+                true => BLUE,
+                false => BLACK,
+            });
+            assert_eq!(read(&color, 4), want, "{name}: the texels");
+            println!(
+                "{name}: {} viewports past bounds [{low}, {high}] and dimensions [{wide}, {tall}] \
+                 drew nothing",
+                past.len() + 1
+            );
         });
     }
 
@@ -2616,10 +2747,10 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
 
     /// A draw whose vertex function takes a bound buffer's address to be a multiple of its
     /// argument's alignment (`colored_vertex`'s `float2` positions, 8, and `float4` colours, 16)
-    /// that the address, the buffer's `gpuAddress` plus the offset, is not is refused before
-    /// anything is recorded, as Metal's API validation refuses the bind offset
-    /// (`Refusal::BufferOffsetAlignment`); the same buffers bound 16 bytes in then draw, and the
-    /// pass is its two barriers and the segment's end.
+    /// that the address, the buffer's `gpuAddress` plus the offset, is not, and is not a multiple
+    /// of 4 either, is refused before anything is recorded, as Metal's API validation refuses the
+    /// bind offset (`Refusal::BufferOffsetAlignment`); the same buffers bound 16 bytes in then
+    /// draw, and the pass is its two barriers and the segment's end.
     #[test]
     fn every_device_refuses_a_draw_whose_buffer_is_off_its_alignment() {
         let Some(library) = examples() else {
@@ -2653,7 +2784,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
             draw(encoder.set_render_pipeline_state(&state));
-            for (positions_at, colors_at, index, alignment) in [(20, 16, 0, 8), (16, 24, 1, 16)] {
+            for (positions_at, colors_at, index, alignment) in [(18, 16, 0, 8), (16, 18, 1, 16)] {
                 draw(encoder.set_vertex_buffer(Some(&positions), positions_at, 0));
                 draw(encoder.set_vertex_buffer(Some(&colors), colors_at, 1));
                 let at = [positions_at, colors_at][index as usize];
@@ -2690,6 +2821,117 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
             });
             assert_eq!(read(&color, 4), want, "{name}: the texels");
             println!("{name}: binds off 8 and 16 refused before recording; aligned binds drew");
+        });
+    }
+
+    /// A draw whose functions take a bound buffer's address to be a multiple of 8 or 16, its
+    /// argument's alignment, where the address is a multiple of 4 below it, draws, each element
+    /// read at its own address, as plain Metal draws it (Metal's API validation stops the bind):
+    /// `colored_vertex`'s `float2` positions at 20 (4 past a multiple of 8) and `float4` colours
+    /// at 24 (8 past a multiple of 16) draw the top half green; `branching_fragment`'s `float4`
+    /// weights at 4 draw it in the weights' colour; all three so bound in one draw do too; each as
+    /// the same values bound aligned draw. A state's first draw so bound lowers the content that
+    /// holds those slots to 4 (`LoweringInputs::word_bound_buffers`), its functions translated
+    /// again; a later draw so bound finds it. A bind off a multiple of 4 is still refused.
+    #[test]
+    fn every_device_draws_through_buffers_bound_at_a_multiple_of_4_below_their_alignment() {
+        let Some(examples) = examples() else {
+            return;
+        };
+        let Some(branching) = library(&fixtures_dir().join("examples/icb_linked_arguments.ll"))
+        else {
+            return;
+        };
+        let plain = descriptor(&examples, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let mut weighted = plain.clone();
+        weighted.fragment = Some(StageSource::Function(FunctionDescriptor::new(
+            (branching.function("branching_fragment")).expect("the function"),
+        )));
+        // Where the colour is green: weights[5] / weights[6] - weights[7] / weights[8] +
+        // weights[9].
+        const WEIGHED: [f32; 4] = [0.2, 0.4, 0.6, 1.0];
+        let weights: Vec<f32> = ([[0.0; 4]; 5].into_iter())
+            .chain([WEIGHED, [1.0; 4], [0.0; 4], [1.0; 4], [0.0; 4]])
+            .flatten()
+            .collect();
+        let top = [-1.0, 0.0, 3.0, 0.0, -1.0, 4.0];
+        let colors = [GREEN; 3].concat();
+        each_device("draw_word_bound", |name, _, device| {
+            let (plain, weighted) = (
+                state(name, &device, &plain),
+                state(name, &device, &weighted),
+            );
+            let mut buffers = Buffers::new(&device);
+            // `values` `at` bytes into a buffer of their own.
+            let mut placed = |at: u64, values: &[f32]| {
+                let mut bytes = vec![0; at as usize];
+                bytes.extend(floats(values));
+                (buffers.of(&device, &bytes), at)
+            };
+            let color = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(4).expect("a queue");
+            let lowered = || device.counters().metrics().translations;
+            for (case, state, [p, c, w], drawn, variant) in [
+                ("aligned", &weighted, [16, 16, 16], WEIGHED, false),
+                ("vertex", &plain, [20, 24, 16], GREEN, true),
+                ("fragment", &weighted, [16, 16, 4], WEIGHED, true),
+                ("both", &weighted, [20, 24, 4], WEIGHED, true),
+                ("both again", &weighted, [20, 24, 4], WEIGHED, false),
+            ] {
+                let (positions, colors, weights) =
+                    (placed(p, &top), placed(c, &colors), placed(w, &weights));
+                let start = lowered();
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
+                    .unwrap_or_else(|error| panic!("{name} {case}: {error}"));
+                let draw = |result: Result<(), Error>| {
+                    result.unwrap_or_else(|e| panic!("{name} {case}: {e}"))
+                };
+                draw(encoder.set_render_pipeline_state(state));
+                draw(encoder.set_vertex_buffer(Some(&positions.0), positions.1, 0));
+                draw(encoder.set_vertex_buffer(Some(&colors.0), colors.1, 1));
+                draw(encoder.set_fragment_buffer(Some(&weights.0), weights.1, 0));
+                draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+                encoder.end_encoding();
+                run(name, &command_buffer);
+                assert_eq!(
+                    lowered() > start,
+                    variant,
+                    "{name} {case}: a content lowered at the draw"
+                );
+                let want = texels(|_, y| match y {
+                    0..4 => drawn,
+                    _ => BLACK,
+                });
+                assert_eq!(read(&color, 4), want, "{name} {case}: the texels");
+            }
+            // Off a multiple of 4: refused before anything is recorded.
+            let positions = placed(18, &top);
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            (encoder.set_render_pipeline_state(&plain)).expect("a state");
+            (encoder.set_vertex_buffer(Some(&positions.0), positions.1, 0)).expect("a buffer");
+            let colors = placed(16, &colors);
+            (encoder.set_vertex_buffer(Some(&colors.0), colors.1, 1)).expect("a buffer");
+            match encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0) {
+                Err(Error::Refused(Refusal::BufferOffsetAlignment {
+                    index: 0,
+                    offset: 18,
+                    alignment: 8,
+                })) => {}
+                other => panic!("{name}: positions bound at 18: {other:?}"),
+            }
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            println!(
+                "{name}: binds 4 and 8 past their alignment drew through the content holding \
+                 them to 4, in the vertex and the fragment function; a bind 2 past refused"
+            );
         });
     }
 
@@ -3383,6 +3625,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
             );
             same(
                 encoder.set_viewport(Viewport {
+                    origin_x: 4.0,
                     width: -4.0,
                     ..viewport
                 }),
