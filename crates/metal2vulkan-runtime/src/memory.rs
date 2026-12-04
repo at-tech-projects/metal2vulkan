@@ -2152,6 +2152,9 @@ pub(crate) unsafe fn allocate(
         counters.site_allocation(site, info.allocation_size, nanos);
     }
     allocated.map_err(|result| {
+        if std::env::var_os("MTLVK_VENUS_TRACE_ALLOCATIONS").is_some() {
+            eprintln!("mtlvk: allocation failed at {site:?}: {} bytes, memory type {}, {result:?}", info.allocation_size, info.memory_type_index);
+        }
         counters.fall(Gauge::Blocks);
         Error::Vulkan {
             call: "vkAllocateMemory",

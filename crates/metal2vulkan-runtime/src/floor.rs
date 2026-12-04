@@ -1103,6 +1103,9 @@ impl std::error::Error for BelowFloor {}
 /// `Debug` prints the answers, the extensions and the queue family, and leaves out the feature
 /// structures and the memory properties.
 pub struct Capabilities {
+    /// Enable the experimental Dozen fallbacks for this physical device.
+    pub(crate) dozen: bool,
+    pub(crate) venus: bool,
     /// `shaderFloat16`: `half` arithmetic in 16 bits.
     pub float16: bool,
     /// `shaderStorageImageReadWithoutFormat`: storage-image reads without a declared format, on
@@ -1216,7 +1219,17 @@ pub(crate) unsafe fn check(
     physical: vk::PhysicalDevice,
 ) -> Result<Capabilities, BelowFloor> {
     // SAFETY: the caller's contract.
-    decide(&unsafe { query(entry, instance, physical) })
+    let queried = unsafe { query(entry, instance, physical) };
+    let mut driver = vk::PhysicalDeviceDriverProperties::default();
+    let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+    let allow_dozen = std::env::var_os("MTLVK_EXPERIMENTAL_DOZEN").is_some_and(|v| v == "1");
+    let allow_venus = std::env::var_os("MTLVK_EXPERIMENTAL_VENUS").is_some_and(|v| v == "1");
+    if queried.version >= VERSION && (allow_dozen || allow_venus) {
+        unsafe { instance.get_physical_device_properties2(physical, &mut props) };
+    }
+    let dozen = allow_dozen && driver.driver_id == vk::DriverId::MESA_DOZEN;
+    let venus = allow_venus && driver.driver_id == vk::DriverId::MESA_VENUS;
+    decide_for_driver(&queried, dozen, venus)
 }
 
 /// Reads what [`decide`] needs. A device below Vulkan 1.3 gets its version read alone.
@@ -1415,14 +1428,27 @@ unsafe fn query(
 }
 
 /// Decides from what [`query`] read.
+#[cfg(test)]
 pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+    decide_for_driver(device, false, false)
+}
+
+fn decide_for_driver(device: &Queried, dozen: bool, venus: bool) -> Result<Capabilities, BelowFloor> {
     if device.version < VERSION {
         return Err(BelowFloor {
             missing: vec![Missing::Version(device.version)],
         });
     }
     let mut missing = Vec::new();
-    for &extension in DEVICE_EXTENSIONS {
+    let can_calibrate = TIME_DOMAINS.iter().all(|domain| device.time_domains.contains(domain));
+    let required = |extension| {
+        if extension == ash::ext::calibrated_timestamps::NAME {
+            return !(dozen || venus);
+        }
+        !dozen || (extension != ash::ext::line_rasterization::NAME
+            && extension != ash::ext::robustness2::NAME)
+    };
+    for &extension in DEVICE_EXTENSIONS.iter().filter(|&&name| required(name)) {
         if !device
             .extensions
             .iter()
@@ -1441,7 +1467,12 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
     for feature in REQUIRED.iter().chain(portability) {
         if *(feature.field)(&mut reported) == vk::TRUE {
             *(feature.field)(&mut features) = vk::TRUE;
-        } else {
+        } else if !(dozen && matches!(feature.member,
+            "bresenham_lines" | "null_descriptor" | "robust_image_access2"
+            | "logic_op" | "full_draw_index_uint32" | "tessellation_shader"
+            | "shader_tessellation_and_geometry_point_size" | "shader_output_layer"
+            | "multi_viewport" | "shader_output_viewport_index" | "large_points" | "dual_src_blend"
+        )) {
             missing.push(Missing::Feature {
                 structure: feature.structure,
                 member: vulkan_name(feature.member),
@@ -1474,11 +1505,11 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         Some(_) => {}
     }
     // Every memory type counts as one a buffer can use until the device answers.
-    if let Err(lacking) = choose(&device.memory, u32::MAX) {
+    if let Err(lacking) = choose_for_driver(&device.memory, u32::MAX, dozen, venus) {
         missing.extend(lacking);
     }
     for domain in TIME_DOMAINS {
-        if !device.time_domains.contains(&domain) {
+        if !(dozen || venus) && !device.time_domains.contains(&domain) {
             missing.push(Missing::TimeDomain(time_domain_name(domain)));
         }
     }
@@ -1542,6 +1573,8 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
     }
     let indirect_commands = indirect_commands(device, &mut features);
     Ok(Capabilities {
+        dozen,
+        venus,
         float16: features.vulkan12.shader_float16 == vk::TRUE,
         storage_read_without_format: features.core.shader_storage_image_read_without_format
             == vk::TRUE,
@@ -1557,9 +1590,20 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         texel_offset_operand: features.maintenance8.maintenance8 == vk::TRUE,
         attachment_reads,
         feedback_loop,
-        features,
+        features: features.clone(),
         extensions: DEVICE_EXTENSIONS
             .iter()
+            .filter(|&&name| {
+                required(name)
+                    || (listed(name)
+                        && if name == ash::ext::calibrated_timestamps::NAME {
+                            can_calibrate
+                        } else if name == ash::ext::line_rasterization::NAME {
+                            features.line_rasterization.bresenham_lines == vk::TRUE
+                        } else {
+                            features.robustness2.null_descriptor == vk::TRUE
+                        })
+            })
             .chain(
                 OPTIONAL_EXTENSIONS
                     .iter()
@@ -1632,7 +1676,8 @@ pub(crate) unsafe fn memory_types(
 ) -> Result<MemoryTypes, BelowFloor> {
     // SAFETY: the caller's contract.
     let usable = unsafe { buffer_memory_bits(device) };
-    choose(&capabilities.memory, usable).map_err(|missing| BelowFloor { missing })
+    choose_for_driver(&capabilities.memory, usable, capabilities.dozen, capabilities.venus)
+        .map_err(|missing| BelowFloor { missing })
 }
 
 /// The memory types a buffer of [`BUFFER_USAGE`] can use on `device`, as its `memoryTypeBits`.
@@ -1656,9 +1701,19 @@ pub(crate) unsafe fn buffer_memory_bits(device: &ash::Device) -> u32 {
 /// For each of [`MemoryTypes`], the first memory type with its flags whose bit is set in `usable`,
 /// Shared storage's the first of them that is host-coherent too where one is, or a
 /// [`Missing::MemoryType`] for each that has none.
+#[cfg(test)]
 pub(crate) fn choose(
     memory: &vk::PhysicalDeviceMemoryProperties,
     usable: u32,
+) -> Result<MemoryTypes, Vec<Missing>> {
+    choose_for_driver(memory, usable, false, false)
+}
+
+fn choose_for_driver(
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    usable: u32,
+    dozen: bool,
+    venus: bool,
 ) -> Result<MemoryTypes, Vec<Missing>> {
     let first = |flags: vk::MemoryPropertyFlags| {
         (0u32..)
@@ -1666,10 +1721,18 @@ pub(crate) fn choose(
             .find(|(index, kind)| usable & (1 << index) != 0 && kind.property_flags.contains(flags))
             .map(|(index, _)| index)
     };
+    let coherent = RING_MEMORY & !vk::MemoryPropertyFlags::DEVICE_LOCAL;
+    // The Windows Venus renderer can expose a visible VRAM heap whose ring allocations fail.
+    let ring = if venus {
+        let cached = first(coherent | vk::MemoryPropertyFlags::HOST_CACHED);
+        cached.or_else(|| first(coherent))
+    } else {
+        first(RING_MEMORY).or_else(|| if dozen { first(coherent) } else { None })
+    };
     match (
         first(PRIVATE_MEMORY),
         first(SHARED_MEMORY | vk::MemoryPropertyFlags::HOST_COHERENT).or(first(SHARED_MEMORY)),
-        first(RING_MEMORY),
+        ring,
     ) {
         (Some(private), Some(shared), Some(ring)) => Ok(MemoryTypes {
             private,

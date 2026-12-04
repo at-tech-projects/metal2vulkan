@@ -310,6 +310,7 @@ impl Grants {
 
 /// Set 1, its layouts, its default samplers, and the grants of its indices.
 pub(crate) struct Arrays {
+    dummy: Option<dozen_dummy::Dummy>,
     /// Set 0's layout: empty, or, on a device that binds a kernel's buffer arguments
     /// ([`buffer_bindings`]), the kernel's storage buffers.
     first: vk::DescriptorSetLayout,
@@ -332,7 +333,16 @@ pub(crate) struct Arrays {
     samplers: Mutex<Box<[[vk::Sampler; SAMPLER_ARRAYS as usize]]>>,
 }
 
+#[path = "dozen_dummy.rs"]
+mod dozen_dummy;
+
 impl Arrays {
+    fn image_or_dummy(&self, view: vk::ImageView, layout: vk::ImageLayout) -> (vk::ImageView, vk::ImageLayout) {
+        match &self.dummy {
+            Some(dummy) if view == vk::ImageView::null() => (dummy.image_view, vk::ImageLayout::GENERAL),
+            _ => (view, layout),
+        }
+    }
     /// Makes set 1 and writes every element its default; with `seconds`, the sampled-texture
     /// array holds the second elements too. With `buffers`, set 0's layout holds a kernel's
     /// storage buffers ([`buffer_bindings`]); without, it is empty.
@@ -346,9 +356,29 @@ impl Arrays {
         counters: &Counters,
         (seconds, buffers): (bool, bool),
     ) -> Result<Arrays, Error> {
+        unsafe { Self::new_with_dummy(device, counters, (seconds, buffers), None) }
+    }
+
+    pub(crate) unsafe fn new_dozen(
+        device: &ash::Device,
+        counters: &Counters,
+        (seconds, buffers): (bool, bool),
+        memory: &vk::PhysicalDeviceMemoryProperties,
+        family: u32,
+    ) -> Result<Arrays, Error> {
+        let dummy = dozen_dummy::Dummy::new(device, memory, family)?;
+        unsafe { Self::new_with_dummy(device, counters, (seconds, buffers), Some(dummy)) }
+    }
+
+    unsafe fn new_with_dummy(
+        device: &ash::Device,
+        counters: &Counters,
+        (seconds, buffers): (bool, bool),
+        dummy: Option<dozen_dummy::Dummy>,
+    ) -> Result<Arrays, Error> {
         let mut made = Made::default();
         // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
-        let arrays = unsafe { made.make(device, counters, (seconds, buffers)) };
+        let arrays = unsafe { made.make(device, counters, (seconds, buffers), dummy) };
         if arrays.is_err() {
             // SAFETY: nothing else holds what was made.
             unsafe { made.destroy(device, counters) };
@@ -503,7 +533,10 @@ impl Arrays {
     /// The grants' lock is held by a placement or a vacating of the index, and each view is live
     /// and of the device whenever work uses it.
     unsafe fn write_texels(&self, device: &ash::Device, index: u32, views: [vk::BufferView; 2]) {
-        let (uniform, storage) = ([views[0]], [views[1]]);
+        let [uniform, storage] = views.map(|view| [match &self.dummy {
+            Some(dummy) if view == vk::BufferView::null() => dummy.texel_view,
+            _ => view,
+        }]);
         let writes = [
             texel_write(
                 self.set,
@@ -598,12 +631,13 @@ impl Arrays {
             vk::ImageView::null(),
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         ));
+        let (view, layout) = self.image_or_dummy(view, layout);
         let sampled = [vk::DescriptorImageInfo::default()
             .image_view(view)
             .image_layout(layout)];
         let count = 1 + usize::from(storage.is_some());
         let storage = [vk::DescriptorImageInfo::default()
-            .image_view(storage.unwrap_or_default())
+            .image_view(self.image_or_dummy(storage.unwrap_or_default(), vk::ImageLayout::GENERAL).0)
             .image_layout(vk::ImageLayout::GENERAL)];
         if let Some(second) = second {
             // SAFETY: the caller's contract.
@@ -643,6 +677,7 @@ impl Arrays {
         index: u32,
         (view, layout): (vk::ImageView, vk::ImageLayout),
     ) {
+        let (view, layout) = self.image_or_dummy(view, layout);
         let second = [vk::DescriptorImageInfo::default()
             .image_view(view)
             .image_layout(layout)];
@@ -881,7 +916,7 @@ impl Arrays {
         let infos: Vec<vk::DescriptorImageInfo> = (views.iter())
             .map(|&view| {
                 vk::DescriptorImageInfo::default()
-                    .image_view(view)
+                    .image_view(self.image_or_dummy(view, vk::ImageLayout::GENERAL).0)
                     .image_layout(vk::ImageLayout::GENERAL)
             })
             .collect();
@@ -988,6 +1023,7 @@ impl Made {
         device: &ash::Device,
         counters: &Counters,
         (seconds, buffers): (bool, bool),
+        dummy: Option<dozen_dummy::Dummy>,
     ) -> Result<Arrays, Error> {
         let sampled = sampled_images(seconds);
         let bindings = buffer_bindings();
@@ -1072,8 +1108,9 @@ impl Made {
         let compare = default(true)?;
         self.compare = Some(compare);
         // SAFETY: the set is the device's and no command buffer uses it yet.
-        unsafe { fill(device, set, sampled, plain, compare) };
+        unsafe { fill(device, set, sampled, plain, compare, dummy.as_ref()) };
         Ok(Arrays {
+            dummy,
             first,
             layout,
             pool,
@@ -1209,21 +1246,24 @@ unsafe fn fill(
     sampled: u32,
     plain: vk::Sampler,
     compare: vk::Sampler,
+    dummy: Option<&dozen_dummy::Dummy>,
 ) {
+    let image = dummy.map_or(vk::ImageView::null(), |d| d.image_view);
+    let sampled_layout = if dummy.is_some() { vk::ImageLayout::GENERAL } else { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL };
     let sampled = vec![
         vk::DescriptorImageInfo::default()
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            .image_view(image).image_layout(sampled_layout);
         sampled as usize
     ];
     let storage = vec![
-        vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::GENERAL);
+        vk::DescriptorImageInfo::default().image_view(image).image_layout(vk::ImageLayout::GENERAL);
         (TEXTURES + LEVEL_ELEMENTS) as usize
     ];
     let samplers = |sampler| {
         vec![vk::DescriptorImageInfo::default().sampler(sampler); SAMPLER_ELEMENTS as usize]
     };
     let (plains, compares) = (samplers(plain), samplers(compare));
-    let texels = vec![vk::BufferView::null(); TEXTURES as usize];
+    let texels = vec![dummy.map_or(vk::BufferView::null(), |d| d.texel_view); TEXTURES as usize];
     let writes = [
         write(
             set,

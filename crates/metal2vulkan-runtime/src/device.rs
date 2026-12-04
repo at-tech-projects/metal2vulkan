@@ -268,7 +268,8 @@ pub(crate) struct Core {
     /// What the device's timestamps count.
     pub(crate) ticks: Ticks,
     /// `VK_EXT_calibrated_timestamps`, the floor's: the GPU's clock read with the host's.
-    pub(crate) calibrated: ash::ext::calibrated_timestamps::Device,
+    pub(crate) calibrated: Option<ash::ext::calibrated_timestamps::Device>,
+    pub(crate) bresenham_lines: bool,
     /// Device creation enabled the attachment feedback loop (`floor::Capabilities::feedback_loop`):
     /// every render pipeline takes its colour flag, and a draw reads an attachment of its pass
     /// with the image in the feedback layout.
@@ -652,9 +653,13 @@ impl Device {
             .features(core)
             .push_next(&mut vulkan11)
             .push_next(&mut vulkan12)
-            .push_next(&mut vulkan13)
-            .push_next(&mut robustness2)
-            .push_next(&mut line_rasterization);
+            .push_next(&mut vulkan13);
+        if capabilities.extensions.contains(&ash::ext::robustness2::NAME) {
+            features = features.push_next(&mut robustness2);
+        }
+        if capabilities.extensions.contains(&ash::ext::line_rasterization::NAME) {
+            features = features.push_next(&mut line_rasterization);
+        }
         // An optional extension's structure goes in only where the extension is enabled.
         let enabled = |name: &std::ffi::CStr| capabilities.extensions.contains(&name);
         if enabled(ash::khr::shader_maximal_reconvergence::NAME) {
@@ -790,7 +795,9 @@ impl Device {
             properties.properties.limits.timestamp_period,
             families[family as usize].timestamp_valid_bits,
         );
-        let calibrated = ash::ext::calibrated_timestamps::Device::new(vk_instance, &device);
+        let calibrated = enabled(ash::ext::calibrated_timestamps::NAME)
+            .then(|| ash::ext::calibrated_timestamps::Device::new(vk_instance, &device));
+        let bresenham_lines = capabilities.features.line_rasterization.bresenham_lines == vk::TRUE;
         // SAFETY: the device was made from `raw` with `capabilities.extensions`.
         let imports = unsafe {
             Imports::new(
@@ -907,6 +914,7 @@ impl Device {
             counters,
             ticks,
             calibrated,
+            bresenham_lines,
             feedback_loop: capabilities.feedback_loop,
             fault,
             indirect,
@@ -1637,7 +1645,12 @@ unsafe fn objects(
     let made = unsafe { Done::new(device) }.and_then(|mut done| {
         // SAFETY: the device is live, with the floor's features.
         let arrays = match unsafe {
-            Arrays::new(device, counters, (capabilities.attachment_reads, buffers))
+            if capabilities.dozen && !capabilities.extensions.contains(&ash::ext::robustness2::NAME) {
+                Arrays::new_dozen(device, counters, (capabilities.attachment_reads, buffers),
+                    &capabilities.memory, capabilities.queue_family)
+            } else {
+                Arrays::new(device, counters, (capabilities.attachment_reads, buffers))
+            }
         } {
             Ok(arrays) => arrays,
             Err(error) => {

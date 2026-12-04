@@ -613,7 +613,7 @@ pub(crate) enum Gauge {
 
 /// A site that allocates on the consumer's threads, inside its calls, counted on its own in
 /// [`Metrics`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Site {
     /// [`Metrics::texture_allocations`].
     Texture,

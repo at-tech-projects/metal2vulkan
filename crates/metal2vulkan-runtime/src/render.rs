@@ -1691,7 +1691,7 @@ impl RenderCompiled {
         let mut line = vk::PipelineRasterizationLineStateCreateInfoEXT::default()
             .line_rasterization_mode(vk::LineRasterizationModeEXT::BRESENHAM);
         let draws_lines = topology == vk::PrimitiveTopology::LINE_LIST || raster.lines;
-        if draws_lines && !lines_by_device_rule(fixed) {
+        if core.bresenham_lines && draws_lines && !lines_by_device_rule(fixed) {
             rasterization = rasterization.push_next(&mut line);
         }
         // The private sample mask, which the translator states (`GraphicsState::sample_mask`)
